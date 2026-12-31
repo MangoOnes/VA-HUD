@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HUD 编辑器</title>
+<style>
+  body { font-family:"Microsoft YaHei",Arial,sans-serif; background:#0f1923; color:#ece8e1;
+         margin:0; padding:18px; }
+  h1 { font-size:20px; letter-spacing:2px; margin:0 0 12px; }
+  .layout { display:flex; gap:18px; align-items:flex-start; flex-wrap:wrap; }
+  #stageWrap { flex:none; }
+  #stage { position:relative; width:960px; height:540px; overflow:hidden;
+           background:linear-gradient(135deg,#1a2a3a,#0f1923 60%,#243447);
+           border:1px solid #33475c; }
+  #stage .hint { position:absolute; inset:auto 10px 8px auto; color:#5f7185; font-size:12px; }
+  .box { position:absolute; cursor:move; user-select:none; padding:8px 14px;
+         background:rgba(15,25,35,.92); border:1px dashed #4a6076; font-size:15px;
+         white-space:nowrap; }
+  .box.selected { border-color:#ff4655; border-style:solid; }
+  .box.off { opacity:.25; }
+  .panel { min-width:300px; background:#16222e; padding:16px; }
+  .panel h2 { font-size:16px; margin:14px 0 8px; letter-spacing:2px; }
+  .panel h2:first-child { margin-top:0; }
+  label { display:flex; align-items:center; gap:8px; margin:7px 0; font-size:15px; }
+  input[type=text], select { background:#1f2d3a; color:#ece8e1; border:1px solid #33475c;
+                             padding:8px; font-size:15px; }
+  input[type=range] { flex:1; }
+  button { font-size:15px; padding:9px 16px; border:0; cursor:pointer; color:#fff;
+           background:#1f2d3a; margin:4px 4px 4px 0; }
+  button:hover { background:#2a3d4f; } button.red { background:#ff4655; }
+  #msg { color:#3ddc84; min-height:22px; margin-top:8px; }
+  .small { color:#8b978f; font-size:13px; line-height:1.7; }
+</style>
+</head>
+<body>
+<h1>HUD 编辑器（拖拽组件调整位置，保存后实时应用到 OBS 的 HUD）</h1>
+<div class="layout">
+  <div id="stageWrap">
+    <div id="stage"><div class="hint">画布为 1920x1080 的 1/2 缩略图，坐标自动换算</div></div>
+    <p class="small">点选组件后拖动；右侧开关控制显隐。保存为预设后 HUD 立即生效，
+    可保存多套预设随时切换。</p>
+  </div>
+  <div class="panel">
+    <h2>预设</h2>
+    <label>当前预设 <select id="presetSelect"></select>
+      <button onclick="applyPreset()">切换</button></label>
+    <label>新预设名 <input type="text" id="presetName" placeholder="如：校赛专用"></label>
+    <button class="red" onclick="savePreset()">保存当前布局为预设</button>
+    <div id="msg"></div>
+
+    <h2>组件开关</h2>
+    <div id="toggles"></div>
+
+    <h2>颜色与队名</h2>
+    <label>进攻方颜色 <input type="color" id="colorAttack"></label>
+    <label>防守方颜色 <input type="color" id="colorDefense"></label>
+    <label>文字颜色 <input type="color" id="colorText"></label>
+    <label>左队队名 <input type="text" id="teamLeft"></label>
+    <label>右队队名 <input type="text" id="teamRight"></label>
+    <button onclick="saveNames()">保存队名</button>
+
+    <h2>字号与透明度</h2>
+    <label>字号缩放 <input type="range" id="fontScale" min="0.7" max="1.5" step="0.05">
+      <span id="fontScaleVal"></span></label>
+    <label>不透明度 <input type="range" id="opacity" min="0.3" max="1" step="0.02">
+      <span id="opacityVal"></span></label>
+    <button class="red" onclick="savePreset()">应用并保存</button>
+  </div>
+</div>
+
+<script>
+  const COMPONENTS = {
+    matchbar:'顶部比分条', left_panel:'左选手面板', right_panel:'右选手面板',
+    economy:'经济条', round_history:'回合历史', banner:'阶段横幅',
+  };
+  const SCALE = 0.5; // 舞台 960x540 对应 1920x1080
+  let preset = null, selected = null;
+
+  const stage = document.getElementById('stage');
+  const boxes = {};
+  for (const [name, label] of Object.entries(COMPONENTS)) {
+    const el = document.createElement('div');
+    el.className = 'box'; el.textContent = label; el.dataset.name = name;
+    stage.appendChild(el); boxes[name] = el;
+    el.addEventListener('pointerdown', e => {
+      selected = name;
+      document.querySelectorAll('.box').forEach(b => b.classList.toggle('selected', b === el));
+      const startX = e.clientX, startY = e.clientY;
+      const comp = preset.components[name];
+      const origX = comp.x, origY = comp.y;
+      const move = ev => {
+        comp.x = Math.round(Math.max(0, Math.min(1900, origX + (ev.clientX - startX) / SCALE)));
+        comp.y = Math.round(Math.max(0, Math.min(1060, origY + (ev.clientY - startY) / SCALE)));
+        draw();
+      };
+      const up = () => {
+        removeEventListener('pointermove', move);
+        removeEventListener('pointerup', up);
+      };
+      addEventListener('pointermove', move);
+      addEventListener('pointerup', up);
+    });
+  }
+
+  function draw() {
+    for (const [name, el] of Object.entries(boxes)) {
+      const comp = preset.components[name] || { x:0, y:0, visible:true };
+      el.style.left = comp.x * SCALE + 'px';
+      el.style.top = comp.y * SCALE + 'px';
+      el.classList.toggle('off', comp.visible === false);
+      el.style.borderTop = '3px solid ' + (preset.colors?.attack || '#ff4655');
+    }
+    document.getElementById('toggles').innerHTML = Object.entries(COMPONENTS).map(
+      ([name, label]) => `<label><input type="checkbox" data-comp="${name}"
+        ${preset.components[name]?.visible === false ? '' : 'checked'}> ${label}</label>`
+    ).join('');
+    document.querySelectorAll('#toggles input').forEach(cb =>
+      cb.addEventListener('change', () => {
+        preset.components[cb.dataset.comp].visible = cb.checked; draw();
+      }));
+  }
+
+  function syncControls() {
+    document.getElementById('colorAttack').value = preset.colors?.attack || '#ff4655';
+    document.getElementById('colorDefense').value = preset.colors?.defense || '#00c4b3';
+    document.getElementById('colorText').value = preset.colors?.text || '#ece8e1';
+    document.getElementById('fontScale').value = preset.font_scale || 1;
+    document.getElementById('opacity').value = preset.opacity ?? 0.92;
+    updateRangeLabels();
+  }
+  function updateRangeLabels() {
+    document.getElementById('fontScaleVal').textContent =
+      Number(document.getElementById('fontScale').value).toFixed(2);
+    document.getElementById('opacityVal').textContent =
+      Number(document.getElementById('opacity').value).toFixed(2);
+  }
+  document.getElementById('fontScale').addEventListener('input', updateRangeLabels);
+  document.getElementById('opacity').addEventListener('input', updateRangeLabels);
+
+  function collect() {
+    preset.colors = {
+      attack: document.getElementById('colorAttack').value,
+      defense: document.getElementById('colorDefense').value,
+      text: document.getElementById('colorText').value,
+      panel: preset.colors?.panel || '#0f1923',
+    };
+    preset.font_scale = Number(document.getElementById('fontScale').value);
+    preset.opacity = Number(document.getElementById('opacity').value);
+    return preset;
+  }
+
+  async function post(path, body) {
+    const res = await fetch(path, { method:'POST',
+      headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+    return res.json();
+  }
+
+  async function savePreset() {
+    const name = document.getElementById('presetName').value.trim() ||
+      document.getElementById('presetSelect').value;
+    if (!name) { msg('先填预设名'); return; }
+    await post('/api/preset', { name, preset: collect() });
+    msg(`已保存并应用预设「${name}」，HUD 已实时更新`);
+    await load(name);
+  }
+  async function applyPreset() {
+    const name = document.getElementById('presetSelect').value;
+    await post('/api/preset', { apply: name });
+    msg(`已切换到预设「${name}」`);
+    await load(name);
+  }
+  async function saveNames() {
+    await post('/api/manual', { action:'set_names',
+      team_left: document.getElementById('teamLeft').value || undefined,
+      team_right: document.getElementById('teamRight').value || undefined });
+    msg('队名已保存');
+  }
+  function msg(t) { document.getElementById('msg').textContent = t; }
+
+  async function load(activeName) {
+    const [state, presets] = await Promise.all([
+      (await fetch('/api/state')).json(),
+      (await fetch('/api/presets')).json(),
+    ]);
+    const select = document.getElementById('presetSelect');
+    select.innerHTML = Object.keys(presets.presets)
+      .map(n => `<option ${n === (activeName || presets.active_preset) ? 'selected' : ''}>${n}</option>`)
+      .join('');
+    preset = JSON.parse(JSON.stringify(
+      presets.presets[activeName || presets.active_preset] || state.preset || {}));
+    preset.components = preset.components || {};
+    for (const name of Object.keys(COMPONENTS)) {
+      preset.components[name] = preset.components[name] || { x:100, y:100, visible:true };
+    }
+    document.getElementById('teamLeft').value = state.team_left;
+    document.getElementById('teamRight').value = state.team_right;
+    syncControls(); draw();
+  }
+  load();
+</script>
+</body>
+</html>
