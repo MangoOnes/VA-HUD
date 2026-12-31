@@ -2,3 +2,4 @@ test-shots/
 __pycache__/
 presets.json
 presets_test.json
+preview/
