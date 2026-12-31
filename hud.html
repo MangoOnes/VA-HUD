@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Valorant HUD v2</title>
+<style>
+  /* 透明底 OBS 叠加层。布局/颜色/显隐由预设（编辑器 /editor）控制，1920x1080 画布坐标。 */
+  :root { --attack:#ff4655; --defense:#00c4b3; --panel:rgba(15,25,35,.92);
+          --text:#ece8e1; --font-scale:1; --opacity:.92; }
+  html, body { margin:0; padding:0; background:transparent; overflow:hidden;
+    font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif; color:var(--text); }
+  .comp { position:absolute; opacity:var(--opacity); transition:all .6s ease;
+          filter:drop-shadow(0 4px 14px rgba(0,0,0,.55)); }
+  .hidden { display:none !important; }
+
+  /* 顶部比分条 */
+  #matchbar { display:flex; align-items:stretch; }
+  .team { background:var(--panel); min-width:200px; display:flex; align-items:center;
+          padding:10px 22px; }
+  .team.left { clip-path:polygon(0 0,100% 0,calc(100% - 18px) 100%,0 100%);
+               justify-content:flex-end; text-align:right; }
+  .team.right { clip-path:polygon(18px 0,100% 0,100% 100%,0 100%); }
+  .team .name { font-size:calc(26px*var(--font-scale)); font-weight:700; letter-spacing:2px;
+                white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:230px; }
+  .team .side { font-size:13px; letter-spacing:2px; opacity:.75; }
+  .team .bar { width:5px; align-self:stretch; margin:2px 14px; }
+  .score { background:#0f1923; display:flex; align-items:center; padding:4px 8px;
+           margin:0 -8px; z-index:1;
+           clip-path:polygon(14px 0,calc(100% - 14px) 0,100% 100%,0 100%); }
+  .score .num { font-size:calc(52px*var(--font-scale)); font-weight:800; line-height:1;
+                min-width:62px; text-align:center; font-variant-numeric:tabular-nums; }
+  .score .colon { font-size:34px; color:#768079; }
+  .meta { position:absolute; top:100%; left:50%; transform:translateX(-50%); margin-top:6px;
+          background:rgba(15,25,35,.85); font-size:16px; letter-spacing:3px;
+          padding:4px 18px; white-space:nowrap;
+          clip-path:polygon(10px 0,calc(100% - 10px) 0,100% 100%,0 100%); }
+  .bump { animation:bump .45s ease; } @keyframes bump { 30% { transform:scale(1.25); } }
+
+  /* 两侧选手面板 */
+  .players { width:330px; background:var(--panel); padding:8px 0;
+             clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%); }
+  #right_panel { clip-path:polygon(14px 0,100% 0,100% 100%,0 100%); }
+  .players h3 { margin:2px 16px 8px; font-size:16px; letter-spacing:3px; }
+  .prow { display:flex; align-items:center; gap:10px; padding:6px 16px;
+          font-size:calc(17px*var(--font-scale)); transition:all .5s ease; }
+  .prow.dead { opacity:.32; filter:grayscale(1); }
+  .prow .agent { width:64px; font-weight:700; white-space:nowrap; overflow:hidden; }
+  .prow .pid { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .prow .credits { color:#ffd76a; font-variant-numeric:tabular-nums; min-width:52px; text-align:right; }
+  .prow .kda { color:#aeb8b0; font-variant-numeric:tabular-nums; min-width:74px; text-align:right; }
+  .prow .ult { min-width:44px; text-align:right; font-variant-numeric:tabular-nums; }
+  .prow .ult.ready { color:#ff4655; font-weight:800; }
+  .alive-dot { width:9px; height:9px; border-radius:50%; background:#3ddc84; flex:none; }
+  .prow.dead .alive-dot { background:#555; }
+
+  /* 紧凑模式（回合进行中自动收缩）：面板只留英雄+存活，经济条隐藏 */
+  body.compact .players { width:150px; }
+  body.compact .prow .pid, body.compact .prow .credits,
+  body.compact .prow .kda, body.compact .prow .ult { display:none; }
+  body.compact #economy { opacity:0; transform:translateY(24px); pointer-events:none; }
+
+  #economy { display:flex; gap:0; background:var(--panel); font-size:19px;
+             padding:10px 26px; letter-spacing:1px;
+             clip-path:polygon(14px 0,calc(100% - 14px) 0,100% 100%,0 100%); }
+  #economy b { color:#ffd76a; font-variant-numeric:tabular-nums; }
+  #economy .sep { margin:0 20px; color:#768079; }
+
+  #round_history { display:flex; gap:5px; align-items:center; background:rgba(15,25,35,.7);
+                   padding:7px 14px; }
+  #round_history .dot { width:13px; height:13px; transform:rotate(45deg); }
+  #round_history .label { font-size:13px; letter-spacing:2px; margin-right:6px; opacity:.8; }
+
+  #banner { background:var(--panel); font-size:30px; font-weight:800; letter-spacing:8px;
+            padding:12px 44px; text-align:center;
+            clip-path:polygon(18px 0,calc(100% - 18px) 0,100% 100%,0 100%); }
+  #paused { position:absolute; top:6px; right:12px; color:#ffb3ba; font-size:14px;
+            letter-spacing:2px; text-shadow:0 1px 4px #000; display:none; }
+</style>
+</head>
+<body>
+<div class="comp" id="matchbar">
+  <div class="team left"><div><div class="name" id="teamLeft">进攻方</div>
+    <div class="side" id="sideLeft">进攻</div></div><div class="bar" id="barLeft"></div></div>
+  <div class="score"><div class="num" id="scoreLeft">0</div><div class="colon">:</div>
+    <div class="num" id="scoreRight">0</div></div>
+  <div class="team right"><div class="bar" id="barRight"></div>
+    <div><div class="name" id="teamRight">防守方</div>
+    <div class="side" id="sideRight">防守</div></div></div>
+  <div class="meta" id="meta">第 1 回合 · BO3</div>
+</div>
+
+<div class="comp players" id="left_panel"><h3 id="leftTitle">左队</h3><div id="leftRows"></div></div>
+<div class="comp players" id="right_panel"><h3 id="rightTitle">右队</h3><div id="rightRows"></div></div>
+
+<div class="comp" id="economy">
+  <span id="ecoLeftName">左队</span>&nbsp;经济 <b id="ecoLeft">0</b>
+  <span class="sep">|</span>
+  <span id="ecoRightName">右队</span>&nbsp;经济 <b id="ecoRight">0</b>
+</div>
+
+<div class="comp" id="round_history"><span class="label">回合</span><span id="historyDots"></span></div>
+<div class="comp hidden" id="banner">暂停</div>
+<div id="paused">自动识别已暂停（手动模式）</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  let lastScore = { left:null, right:null };
+  const PHASE_LABEL = { buy:'购买阶段', live:'回合进行中', round_end:'回合结束', timeout:'战术暂停' };
+
+  function applyPreset(preset) {
+    if (!preset) return;
+    const c = preset.colors || {};
+    const root = document.documentElement.style;
+    if (c.attack) root.setProperty('--attack', c.attack);
+    if (c.defense) root.setProperty('--defense', c.defense);
+    if (c.text) root.setProperty('--text', c.text);
+    if (preset.font_scale) root.setProperty('--font-scale', preset.font_scale);
+    if (preset.opacity != null) root.setProperty('--opacity', preset.opacity);
+    for (const [name, comp] of Object.entries(preset.components || {})) {
+      const el = $(name);
+      if (!el) continue;
+      if (comp.x != null) el.style.left = comp.x + 'px';
+      if (comp.y != null) el.style.top = comp.y + 'px';
+      el.dataset.presetVisible = comp.visible === false ? '0' : '1';
+      if (name !== 'banner') el.classList.toggle('hidden', comp.visible === false);
+    }
+  }
+
+  function setScore(el, value, key) {
+    if (lastScore[key] !== value) {
+      el.textContent = value;
+      if (lastScore[key] !== null) {
+        el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump');
+      }
+      lastScore[key] = value;
+    }
+  }
+
+  function playerRow(p, color) {
+    const kda = [p.kills, p.deaths, p.assists].map(v => v == null ? '-' : v).join('/');
+    const ultReady = p.ult_points != null && p.ult_max && p.ult_points >= p.ult_max;
+    return `<div class="prow ${p.alive === false ? 'dead' : ''}">
+      <span class="alive-dot"></span>
+      <span class="agent" style="color:${color}">${p.agent || '—'}</span>
+      <span class="pid">${p.display || p.id || '—'}</span>
+      <span class="credits">${p.credits == null ? '—' : '¤' + p.credits}</span>
+      <span class="kda">${kda}</span>
+      <span class="ult ${ultReady ? 'ready' : ''}">${p.ult_points == null ? '—' :
+        '◆' + p.ult_points + '/' + (p.ult_max || 7)}</span></div>`;
+  }
+
+  function render(d) {
+    applyPreset(d.preset);
+    const leftAttack = d.left_side !== 'defense';
+    const attack = getComputedStyle(document.documentElement).getPropertyValue('--attack').trim();
+    const defense = getComputedStyle(document.documentElement).getPropertyValue('--defense').trim();
+    const colorL = leftAttack ? attack : defense;
+    const colorR = leftAttack ? defense : attack;
+    $('teamLeft').textContent = d.team_left;
+    $('teamRight').textContent = d.team_right;
+    $('sideLeft').textContent = leftAttack ? '进攻' : '防守';
+    $('sideRight').textContent = leftAttack ? '防守' : '进攻';
+    $('barLeft').style.background = colorL;
+    $('barRight').style.background = colorR;
+    $('scoreLeft').style.color = colorL;
+    $('scoreRight').style.color = colorR;
+    setScore($('scoreLeft'), d.left, 'left');
+    setScore($('scoreRight'), d.right, 'right');
+    $('meta').textContent =
+      `第 ${d.round} 回合 · BO${d.bo || 3}${d.map_name ? ' · ' + d.map_name : ''} · ${PHASE_LABEL[d.phase] || ''}`;
+    $('leftTitle').textContent = d.team_left;
+    $('rightTitle').textContent = d.team_right;
+    $('leftTitle').style.color = colorL;
+    $('rightTitle').style.color = colorR;
+    const players = d.players || [];
+    $('leftRows').innerHTML = players.filter(p => p.team === 'left')
+      .map(p => playerRow(p, colorL)).join('');
+    $('rightRows').innerHTML = players.filter(p => p.team === 'right')
+      .map(p => playerRow(p, colorR)).join('');
+    $('ecoLeftName').textContent = d.team_left;
+    $('ecoRightName').textContent = d.team_right;
+    $('ecoLeft').textContent = (d.economy || {}).left ?? 0;
+    $('ecoRight').textContent = (d.economy || {}).right ?? 0;
+    $('historyDots').innerHTML = (d.round_history || []).map(
+      r => `<span class="dot" style="display:inline-block;background:${r === 'L' ? colorL : colorR}"></span>`
+    ).join(' ');
+    // 自动收缩：购买/暂停/回合结束展开；回合进行中超过延迟后收缩
+    const compact = d.phase === 'live' &&
+      (d.phase_elapsed || 0) >= (d.live_collapse_delay ?? 5);
+    document.body.classList.toggle('compact', compact);
+    const banner = $('banner');
+    if (banner.dataset.presetVisible === '0') {
+      banner.classList.add('hidden');
+    } else if (d.phase === 'timeout') {
+      banner.textContent = '战术暂停';
+      banner.classList.remove('hidden');
+    } else if (d.phase === 'buy') {
+      const remain = Math.max(0, Math.ceil((d.buy_seconds || 30) - (d.phase_elapsed || 0)));
+      banner.textContent = `购买阶段 ${remain}s`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+    $('paused').style.display = d.auto_paused ? 'block' : 'none';
+  }
+
+  async function poll() {
+    try { render(await (await fetch('/api/state', { cache:'no-store' })).json()); }
+    catch (e) { /* 服务暂不可达时保持显示 */ }
+  }
+  poll();
+  setInterval(poll, 500);
+</script>
+</body>
+</html>
