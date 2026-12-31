@@ -125,9 +125,10 @@ def segment_digits(binary):
     for c in contours:
         x, y, w, hh = cv2.boundingRect(c)
         # 过滤太小/太矮的噪点和横贯整图的边框线
-        if hh < h_img * 0.35 or w < 4 or hh > h_img * 0.98:
+        # 真实记分板数字只有约 13px 高（1080p），小写字母更矮，阈值放宽
+        if hh < h_img * 0.28 or w < 3 or hh > h_img * 0.98:
             continue
-        if cv2.contourArea(c) < 30:
+        if cv2.contourArea(c) < 12:
             continue
         boxes.append((x, y, w, hh))
     boxes.sort(key=lambda b: b[0])
@@ -155,6 +156,18 @@ class DigitRecognizer:
         font = _find_font(config.get("template_font_path", ""))
         rendered = _render_templates(font)
         self.templates = {d: [t] for d, t in rendered.items()}
+        # 真实游戏字体偏窄（DIN 类），多渲染几款常见字体作模板补充，
+        # 提高真实截图数字匹配率；不存在的字体自动跳过
+        for extra in (r"C:\Windows\Fonts\arialn.ttf",
+                      r"C:\Windows\Fonts\bahnschrift.ttf",
+                      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                      "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                      "/usr/share/fonts/truetype/noto/NotoSans-CondensedBold.ttf",
+                      "/usr/share/fonts/truetype/noto/NotoSans-Condensed.ttf"):
+            if extra != font and os.path.isfile(extra):
+                for d, t in _render_templates(extra).items():
+                    self.templates.setdefault(d, []).append(t)
         user = _load_user_templates()
         for d, samples in user.items():
             # 用户真实样本优先，字体模板作补充
