@@ -38,8 +38,8 @@ DEFAULT_PRESET = {
         "left_panel": {"x": 24, "y": 300, "visible": True},
         "right_panel": {"x": 1556, "y": 300, "visible": True},
         "economy": {"x": 650, "y": 880, "visible": True},
-        "round_history": {"x": 750, "y": 150, "visible": True},
-        "banner": {"x": 750, "y": 210, "visible": True},
+        "round_history": {"x": 700, "y": 166, "visible": True},
+        "banner": {"x": 750, "y": 222, "visible": True},
     },
     "font_scale": 1.0, "opacity": 0.95, "auto_collapse": True,
 }
@@ -304,15 +304,34 @@ class HudOverlay:
         except Exception:
             pass
 
+    # ---- 绘制工具 ----
+    @staticmethod
+    def _shade(hex_color, factor):
+        """把 #rrggbb 按 factor 变暗/变亮（factor<1 变暗）。"""
+        try:
+            r = int(hex_color[1:3], 16); g = int(hex_color[3:5], 16); b = int(hex_color[5:7], 16)
+        except (ValueError, IndexError, TypeError):
+            return hex_color
+        clamp = lambda v: max(0, min(255, int(v * factor)))
+        return f"#{clamp(r):02x}{clamp(g):02x}{clamp(b):02x}"
+
+    def _panel(self, x, y, w, h, fill, cut=14, outline=""):
+        """无畏契约式切角面板（右上/左下切角）。"""
+        c = self.canvas
+        pts = [x, y, x + w - cut, y, x + w, y + cut, x + w, y + h,
+               x + cut, y + h, x, y + h - cut]
+        return c.create_polygon(pts, fill=fill, outline=outline, width=1)
+
     def _refresh(self):
         if self.visible:
             try:
                 self._draw(self.controller.snapshot())
             except Exception:
                 pass
-        self.win.after(500, self._refresh)
+        self.win.after(100, self._refresh)
 
     def _draw(self, snap):
+        import time as _time
         c = self.canvas
         c.delete("all")
         w, h = self.win.winfo_width(), self.win.winfo_height()
@@ -325,13 +344,23 @@ class HudOverlay:
             self.win.attributes("-alpha", float(preset.get("opacity", 0.95)))
         except self.tk.TclError:
             pass
+        # 场景切换动画计时
+        scene = snap.get("scene", "live")
+        if scene != getattr(self, "_last_scene", None):
+            self._last_scene = scene
+            self._scene_since = _time.time()
+        scene_t = min(1.0, (_time.time() - self._scene_since) / 0.45)
+        ease = 1 - (1 - scene_t) ** 3
         collapsed = (preset.get("auto_collapse", True) and snap["phase"] == "live"
                      and snap["phase_elapsed"] > snap["live_collapse_delay"])
-        if snap.get("scene", "live") != "live":
-            self._draw_scene(snap, preset, sx, sy, fs)
-            if snap["scene"] != "pause":
-                return
-            # pause 场景：全屏暂停页已画，不再叠实况 HUD
+        # 收缩滑动进度 0=展开 1=收起
+        if collapsed:
+            slide = min(1.0, (snap["phase_elapsed"] - snap["live_collapse_delay"]) / 0.5)
+        else:
+            slide = 0.0
+        slide = 1 - (1 - slide) ** 3
+        if scene != "live":
+            self._draw_scene(snap, preset, sx, sy, fs, ease)
             return
 
         def pos(name):
@@ -339,85 +368,211 @@ class HudOverlay:
             return comp.get("x", 0) * sx, comp.get("y", 0) * sy
 
         def visible(name):
-            if not comps.get(name, {}).get("visible", True):
-                return False
-            if collapsed and name in ("left_panel", "right_panel", "economy", "banner"):
-                return False
-            return True
+            return comps.get(name, {}).get("visible", True)
 
         def font(size, bold=False):
             return ("Microsoft YaHei", max(9, int(size * fs * sx)),
                     "bold" if bold else "normal")
 
+        panel = colors["panel"]
+        panel2 = self._shade(panel, 1.45)
+        text = colors["text"]
+        muted = "#93a7ba"
         left_color = colors["attack"] if snap["left_side"] == "attack" else colors["defense"]
         right_color = colors["defense"] if snap["left_side"] == "attack" else colors["attack"]
+        dy = (1 - ease) * -26 * sy  # 实况场景切入时自上滑入
 
+        # ===== 顶部比分条 =====
         if visible("matchbar"):
             x, y = pos("matchbar")
-            bw, bh = 800 * sx, 92 * sy
-            c.create_rectangle(x, y, x + bw, y + bh, fill=colors["panel"], outline="")
-            c.create_rectangle(x, y + bh - 6 * sy, x + bw / 2, y + bh, fill=left_color, outline="")
-            c.create_rectangle(x + bw / 2, y + bh - 6 * sy, x + bw, y + bh, fill=right_color, outline="")
-            c.create_text(x + bw * 0.25, y + bh * 0.42, text=snap["team_left"],
-                          fill=colors["text"], font=font(26, True))
-            c.create_text(x + bw * 0.75, y + bh * 0.42, text=snap["team_right"],
-                          fill=colors["text"], font=font(26, True))
-            c.create_text(x + bw / 2, y + bh * 0.42,
-                          text=f"{snap['left']} : {snap['right']}",
-                          fill=colors["text"], font=font(44, True))
-            c.create_text(x + bw / 2, y + bh + 16 * sy,
-                          text=f"BO{snap['bo']} · 第{snap['round']}回合"
-                               + (f" · {snap['map_name']}" if snap["map_name"] else ""),
-                          fill=colors["text"], font=font(15))
+            y += dy
+            bw, bh = 800 * sx, 96 * sy
+            cut = 18 * sx
+            # 底板 + 两侧队色斜块
+            self._panel(x, y, bw, bh, panel, cut)
+            c.create_polygon(x, y, x + bw * 0.40, y, x + bw * 0.40 - 22 * sx, y + bh,
+                             x + cut, y + bh, x, y + bh - cut,
+                             fill=self._shade(left_color, 0.32), outline="")
+            c.create_polygon(x + bw * 0.60, y, x + bw - cut, y, x + bw, y + cut,
+                             x + bw, y + bh, x + bw * 0.60 + 22 * sx, y + bh,
+                             fill=self._shade(right_color, 0.32), outline="")
+            # 中央比分块
+            cx0, cx1 = x + bw * 0.40, x + bw * 0.60
+            c.create_polygon(cx0, y, cx1, y, cx1 + 22 * sx, y + bh, cx0 - 22 * sx, y + bh,
+                             fill="#0a141f", outline="")
+            c.create_rectangle(x, y + bh - 5 * sy, x + bw / 2, y + bh,
+                               fill=left_color, outline="")
+            c.create_rectangle(x + bw / 2, y + bh - 5 * sy, x + bw, y + bh,
+                               fill=right_color, outline="")
+            left_short = snap.get("team_left_short") or snap["team_left"]
+            right_short = snap.get("team_right_short") or snap["team_right"]
+            c.create_text(x + bw * 0.20, y + bh * 0.40, text=left_short,
+                          fill=text, font=font(27, True))
+            c.create_text(x + bw * 0.80, y + bh * 0.40, text=right_short,
+                          fill=text, font=font(27, True))
+            side_l = "进攻 ATTACK" if snap["left_side"] == "attack" else "防守 DEFENSE"
+            side_r = "防守 DEFENSE" if snap["left_side"] == "attack" else "进攻 ATTACK"
+            c.create_text(x + bw * 0.20, y + bh * 0.74, text=side_l,
+                          fill=left_color, font=font(13, True))
+            c.create_text(x + bw * 0.80, y + bh * 0.74, text=side_r,
+                          fill=right_color, font=font(13, True))
+            c.create_text(x + bw * 0.455, y + bh * 0.48, text=str(snap["left"]),
+                          fill=left_color, font=font(52, True))
+            c.create_text(x + bw * 0.50, y + bh * 0.46, text=":",
+                          fill=muted, font=font(36, True))
+            c.create_text(x + bw * 0.545, y + bh * 0.48, text=str(snap["right"]),
+                          fill=right_color, font=font(52, True))
+            # meta 小条
+            meta = (f"第 {snap['round']} 回合 · BO{snap['bo']}"
+                    + (f" · {snap['map_name']}" if snap["map_name"] else "")
+                    + {"buy": " · 购买阶段", "live": " · 回合进行中",
+                       "round_end": " · 回合结束", "timeout": " · 战术暂停"}.get(snap["phase"], ""))
+            mw = max(300 * sx, len(meta) * 17 * sx)
+            mx = x + bw / 2 - mw / 2
+            self._panel(mx, y + bh + 8 * sy, mw, 34 * sy, "#0a141f", 10 * sx)
+            c.create_text(x + bw / 2, y + bh + 25 * sy, text=meta,
+                          fill=muted, font=font(15, True))
 
-        for name, team, color in (("left_panel", "left", left_color),
-                                  ("right_panel", "right", right_color)):
-            if not visible(name):
+        # ===== 两侧选手面板 =====
+        for name, team, color, team_name in (
+                ("left_panel", "left", left_color,
+                 snap.get("team_left_short") or snap["team_left"]),
+                ("right_panel", "right", right_color,
+                 snap.get("team_right_short") or snap["team_right"])):
+            if not visible(name) or slide >= 1.0:
                 continue
             x, y = pos(name)
-            pw, ph = 340 * sx, 320 * sy
-            c.create_rectangle(x, y, x + pw, y + ph, fill=colors["panel"], outline="")
+            pw, ph = 348 * sx, 330 * sy
+            # 收缩时向屏幕外滑出
+            if name == "left_panel":
+                x -= slide * (pw + 40 * sx)
+            else:
+                x += slide * (pw + 40 * sx)
+            y += dy
+            self._panel(x, y, pw, ph, panel, 16 * sx)
             c.create_rectangle(x, y, x + pw, y + 5 * sy, fill=color, outline="")
-            for i, p in enumerate([q for q in snap["players"] if q["team"] == team]):
-                ry = y + (18 + i * 60) * sy
-                fg = colors["text"] if p["alive"] else "#6b7680"
+            eco = snap["economy"][team]
+            c.create_text(x + 16 * sx, y + 26 * sy, anchor="w", text=team_name,
+                          fill=color, font=font(19, True))
+            c.create_text(x + pw - 16 * sx, y + 26 * sy, anchor="e",
+                          text=f"经济 {eco}", fill="#ffd166", font=font(15, True))
+            c.create_line(x + 14 * sx, y + 44 * sy, x + pw - 14 * sx, y + 44 * sy,
+                          fill=self._shade(panel, 2.0), width=1)
+            players = [q for q in snap["players"] if q["team"] == team]
+            for i, p in enumerate(players):
+                ry = y + (74 + i * 52) * sy
+                if i % 2 == 1:
+                    c.create_rectangle(x + 6 * sx, ry - 24 * sy, x + pw - 6 * sx,
+                                       ry + 24 * sy, fill=panel2, outline="")
+                alive = p["alive"]
+                fg = text if alive else "#5d6b78"
+                # 存活点
+                dot = "#3ddc84" if alive else "#46525e"
+                r = 5 * sx
+                c.create_oval(x + 16 * sx - r, ry - 8 * sy - r,
+                              x + 16 * sx + r, ry - 8 * sy + r, fill=dot, outline="")
+                c.create_text(x + 32 * sx, ry - 9 * sy, anchor="w", fill=fg,
+                              font=font(19, True),
+                              text=(p["display"] or p["id"] or f"选手{i + 1}"))
+                if not alive:
+                    bw2, bh2 = 72 * sx, 26 * sy
+                    bx2 = x + pw - 14 * sx - bw2
+                    self._panel(bx2, ry - 22 * sy, bw2, bh2, "#2a1218", 7 * sx,
+                                outline="#7a2430")
+                    c.create_text(bx2 + bw2 / 2, ry - 9 * sy, text="已阵亡",
+                                  fill="#ff8a94", font=font(13, True))
                 kda = "/".join("-" if p[k] is None else str(p[k])
                                for k in ("kills", "deaths", "assists"))
-                ult = "-" if p["ult_points"] is None else f"{p['ult_points']}/{p['ult_max']}"
-                ult_fg = "#ffd166" if (p["ult_points"] or 0) >= p["ult_max"] else fg
-                c.create_text(x + 14 * sx, ry, anchor="w", fill=fg, font=font(19, True),
-                              text=p["display"] or p["id"] or f"选手{i + 1}")
-                c.create_text(x + 14 * sx, ry + 26 * sy, anchor="w", fill=fg, font=font(14),
-                              text=f"{p['agent'] or '—'}  资金 {'—' if p['credits'] is None else p['credits']}"
-                                   f"  KDA {kda}")
-                c.create_text(x + pw - 14 * sx, ry + 13 * sy, anchor="e", fill=ult_fg,
-                              font=font(16, True), text=f"大招 {ult}")
+                credits = "—" if p["credits"] is None else str(p["credits"])
+                c.create_text(x + 32 * sx, ry + 15 * sy, anchor="w",
+                              fill=muted if alive else fg, font=font(14),
+                              text=f"{p['agent'] or '—'}   资金 {credits}")
+                c.create_text(x + pw - 16 * sx, ry + 15 * sy, anchor="e",
+                              fill=muted if alive else fg, font=font(14, True),
+                              text=f"KDA {kda}")
+                # 大招点阵（名字行右侧）
+                ult_max = max(1, int(p.get("ult_max") or 7))
+                ult_pts = p["ult_points"]
+                ready = ult_pts is not None and ult_pts >= ult_max
+                if not alive:
+                    pass  # 阵亡徽标已占右侧，不再画大招点
+                elif ready:
+                    bw2, bh2 = 86 * sx, 26 * sy
+                    bx2 = x + pw - 14 * sx - bw2
+                    self._panel(bx2, ry - 22 * sy, bw2, bh2, "#ff4655", 7 * sx)
+                    c.create_text(bx2 + bw2 / 2, ry - 9 * sy, text="大招就绪",
+                                  fill="#ffffff", font=font(13, True))
+                else:
+                    pip_r, pip_gap = 4.2 * sx, 13 * sx
+                    total_w = pip_gap * (ult_max - 1)
+                    px = x + pw - 18 * sx - total_w
+                    for j in range(ult_max):
+                        filled = ult_pts is not None and j < ult_pts
+                        fill = "#ffd166" if filled else "#33465c"
+                        cy = ry - 9 * sy
+                        c.create_polygon(px + j * pip_gap, cy - pip_r,
+                                         px + j * pip_gap + pip_r, cy,
+                                         px + j * pip_gap, cy + pip_r,
+                                         px + j * pip_gap - pip_r, cy,
+                                         fill=fill, outline="")
 
-        if visible("economy"):
+        # ===== 经济条（比例） =====
+        if visible("economy") and slide < 1.0:
             x, y = pos("economy")
-            ew, eh = 620 * sx, 52 * sy
-            c.create_rectangle(x, y, x + ew, y + eh, fill=colors["panel"], outline="")
-            c.create_text(x + ew / 2, y + eh / 2, fill=colors["text"], font=font(19, True),
-                          text=f"经济  {snap['economy']['left']}  :  {snap['economy']['right']}")
+            ew, eh = 620 * sx, 56 * sy
+            y += slide * 90 * sy
+            self._panel(x, y, ew, eh, panel, 12 * sx)
+            el, er = snap["economy"]["left"], snap["economy"]["right"]
+            total = max(1, el + er)
+            bar_x, bar_w = x + 130 * sx, ew - 260 * sx
+            lw = bar_w * el / total
+            c.create_rectangle(bar_x, y + eh * 0.36, bar_x + lw, y + eh * 0.64,
+                               fill=left_color, outline="")
+            c.create_rectangle(bar_x + lw, y + eh * 0.36, bar_x + bar_w, y + eh * 0.64,
+                               fill=right_color, outline="")
+            c.create_text(x + 18 * sx, y + eh / 2, anchor="w", fill="#ffd166",
+                          font=font(19, True), text=f"{el}")
+            c.create_text(x + ew - 18 * sx, y + eh / 2, anchor="e", fill="#ffd166",
+                          font=font(19, True), text=f"{er}")
 
+        # ===== 回合历史菱形 =====
         if visible("round_history"):
             x, y = pos("round_history")
-            for i, winner in enumerate(snap["round_history"][-24:]):
-                cx = x + (14 + i * 26) * sx
-                color = left_color if winner == "L" else right_color
-                r = 8 * sx
-                c.create_polygon(cx, y, cx + r, y + r, cx, y + 2 * r, cx - r, y + r,
-                                 fill=color, outline="")
+            y += dy
+            hist = snap["round_history"][-24:]
+            if hist:
+                hw = (len(hist) * 26 + 70) * sx
+                self._panel(x, y - 8 * sy, hw, 40 * sy, "#0a141f", 10 * sx)
+                c.create_text(x + 14 * sx, y + 12 * sy, anchor="w", text="回合",
+                              fill=muted, font=font(13, True))
+                for i, winner in enumerate(hist):
+                    cx = x + (62 + i * 26) * sx
+                    cy = y + 12 * sy
+                    color = left_color if winner == "L" else right_color
+                    # 半场分隔（第12回合后）
+                    if i == 12:
+                        c.create_line(cx - 13 * sx, y - 2 * sy, cx - 13 * sx, y + 26 * sy,
+                                      fill="#46586c", width=2)
+                    r = 8 * sx
+                    last = i == len(hist) - 1
+                    c.create_polygon(cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy,
+                                     fill=color, outline="#ece8e1" if last else "",
+                                     width=2 if last else 1)
 
-        if visible("banner"):
-            text = {"buy": f"购买阶段 {max(0, int(snap['buy_seconds'] - snap['phase_elapsed']))}s",
-                    "timeout": "战术暂停", "round_end": "回合结束"}.get(snap["phase"], "")
-            if text:
+        # ===== 阶段横幅 =====
+        if visible("banner") and slide < 1.0:
+            text_b = {"buy": f"购买阶段 {max(0, int(snap['buy_seconds'] - snap['phase_elapsed']))}s",
+                      "timeout": "战术暂停", "round_end": "回合结束"}.get(snap["phase"], "")
+            if text_b:
                 x, y = pos("banner")
-                bw, bh = 420 * sx, 60 * sy
-                c.create_rectangle(x, y, x + bw, y + bh, fill=colors["panel"], outline="")
-                c.create_text(x + bw / 2, y + bh / 2, text=text,
-                              fill=colors["text"], font=font(24, True))
+                bw, bh = 420 * sx, 62 * sy
+                accent = "#ffd166" if snap["phase"] == "buy" else "#ff4655"
+                self._panel(x, y, bw, bh, "#0a141f", 14 * sx)
+                c.create_rectangle(x, y, x + 6 * sx, y + bh, fill=accent, outline="")
+                c.create_rectangle(x + bw - 6 * sx, y, x + bw, y + bh,
+                                   fill=accent, outline="")
+                c.create_text(x + bw / 2, y + bh / 2, text=text_b,
+                              fill=text, font=font(25, True))
 
 
     def _logo(self, path, max_w, max_h):
@@ -437,87 +592,186 @@ class HudOverlay:
         self._logo_cache[key] = img
         return img
 
-    def _draw_scene(self, snap, preset, sx, sy, fs):
+    def _draw_scene(self, snap, preset, sx, sy, fs, ease=1.0):
         """导播台全屏场景：待机/地图开场/对阵介绍/暂停/赛后结算。"""
         c = self.canvas
         w, h = self.win.winfo_width(), self.win.winfo_height()
         colors = preset["colors"]
         scene = snap.get("scene", "standby")
+        panel = colors["panel"]
+        text = colors["text"]
+        muted = "#93a7ba"
+        red, teal, gold = "#ff4655", "#00c4b3", "#ffd166"
+        left_color = colors["attack"] if snap["left_side"] == "attack" else colors["defense"]
+        right_color = colors["defense"] if snap["left_side"] == "attack" else colors["attack"]
+        dy = (1 - ease) * 34 * sy  # 内容淡入上浮（几何近似）
 
         def font(size, bold=False):
             return ("Microsoft YaHei", max(10, int(size * fs * sx)),
                     "bold" if bold else "normal")
 
-        c.create_rectangle(0, 0, w, h, fill=colors["panel"], outline="")
-        c.create_rectangle(0, h * 0.86, w, h * 0.86 + 6 * sy, fill="#ff4655", outline="")
+        # 背景：深蓝黑 + 横向色带 + 角落斜纹
+        c.create_rectangle(0, 0, w, h, fill=self._shade(panel, 0.72), outline="")
+        c.create_rectangle(0, h * 0.30, w, h * 0.72, fill=panel, outline="")
+        for i in range(7):
+            ox = w - (i * 46 + 30) * sx
+            c.create_polygon(ox, 0, ox + 20 * sx, 0, ox - 90 * sx, 190 * sy,
+                             ox - 110 * sx, 190 * sy,
+                             fill=self._shade(red, 0.55) if i % 2 == 0 else self._shade(panel, 1.8),
+                             outline="")
+            ox2 = (i * 46 + 30) * sx
+            c.create_polygon(ox2, h, ox2 + 20 * sx, h, ox2 + 110 * sx, h - 190 * sy,
+                             ox2 + 90 * sx, h - 190 * sy,
+                             fill=self._shade(teal, 0.5) if i % 2 == 0 else self._shade(panel, 1.8),
+                             outline="")
+        c.create_rectangle(0, h * 0.865, w, h * 0.865 + 5 * sy, fill=red, outline="")
+        c.create_text(w / 2, h * 0.915, text="V A - H U D · 无畏契约自办赛",
+                      fill=muted, font=font(17, True))
+
         left_name = snap["team_left_short"] or snap["team_left"]
         right_name = snap["team_right_short"] or snap["team_right"]
         countdown = snap.get("countdown_remaining")
         countdown_text = ("" if countdown is None else
                           f"{countdown // 60:02d}:{countdown % 60:02d}")
 
-        def teams_row(y, name_size=54):
-            for cx, name, logo_path in ((w * 0.28, left_name, snap["team_left_logo"]),
-                                        (w * 0.72, right_name, snap["team_right_logo"])):
-                logo = self._logo(logo_path, 220 * sx, 220 * sy)
-                if logo is not None:
-                    c.create_image(cx, y - 150 * sy, image=logo)
-                c.create_text(cx, y, text=name, fill=colors["text"],
-                              font=font(name_size, True))
-            c.create_text(w / 2, y, text="VS", fill="#ff4655", font=font(44, True))
+        def kicker(y, txt, color=red):
+            half = (len(txt) * 12 + 26) * sx
+            c.create_rectangle(w / 2 - half - 96 * sx, y - 2 * sy, w / 2 - half, y + 2 * sy,
+                               fill=color, outline="")
+            c.create_rectangle(w / 2 + half, y - 2 * sy, w / 2 + half + 96 * sx, y + 2 * sy,
+                               fill=color, outline="")
+            c.create_text(w / 2, y, text=txt, fill=color, font=font(19, True))
+
+        def team_block(cx, name, full, logo_path, color, y, name_size=58):
+            # 队徽位：切角框 + 图片或首字
+            bw, bh = 230 * sx, 230 * sy
+            self._panel(cx - bw / 2, y - bh / 2, bw, bh, "#0a141f", 26 * sx,
+                        outline=self._shade(color, 0.9))
+            c.create_rectangle(cx - bw / 2, y + bh / 2 - 7 * sy, cx + bw / 2, y + bh / 2,
+                               fill=color, outline="")
+            logo = self._logo(logo_path, 190 * sx, 190 * sy)
+            if logo is not None:
+                c.create_image(cx, y - 8 * sy, image=logo)
+            else:
+                c.create_text(cx, y - 8 * sy, text=(name or "?")[:2],
+                              fill=color, font=font(64, True))
+            c.create_text(cx, y + bh / 2 + 52 * sy, text=name,
+                          fill=text, font=font(name_size, True))
+            if full and full != name:
+                c.create_text(cx, y + bh / 2 + 52 * sy + name_size * 0.95 * sy,
+                              text=full, fill=muted, font=font(22))
+
+        def vs_badge(y):
+            r = 52 * sx
+            c.create_polygon(w / 2, y - r, w / 2 + r, y, w / 2, y + r, w / 2 - r, y,
+                             fill=red, outline="")
+            c.create_text(w / 2, y, text="VS", fill="#ffffff", font=font(34, True))
+
+        def teams_row(y, name_size=58):
+            team_block(w * 0.27, left_name, snap["team_left"],
+                       snap["team_left_logo"], left_color, y, name_size)
+            team_block(w * 0.73, right_name, snap["team_right"],
+                       snap["team_right_logo"], right_color, y, name_size)
+            vs_badge(y)
 
         if scene == "standby":
-            c.create_text(w / 2, h * 0.30, text="VA-HUD", fill=colors["text"],
-                          font=font(72, True))
-            c.create_text(w / 2, h * 0.42, text="比赛即将开始", fill=colors["text"],
-                          font=font(36))
+            kicker(h * 0.14 + dy, "S T A N D B Y")
+            c.create_text(w / 2, h * 0.215 + dy, text="比赛即将开始",
+                          fill=text, font=font(64, True))
             if countdown_text:
-                c.create_text(w / 2, h * 0.56, text=countdown_text,
-                              fill="#ff4655", font=font(64, True))
-            teams_row(h * 0.76, 40)
+                c.create_text(w / 2, h * 0.33 + dy, text=countdown_text,
+                              fill=red, font=font(88, True))
+            teams_row(h * 0.60 + dy, 46)
         elif scene == "map_intro":
-            c.create_text(w / 2, h * 0.28, text="本场地图", fill=colors["text"],
-                          font=font(34))
-            c.create_text(w / 2, h * 0.42, text=snap["map_name"] or "待定",
-                          fill=colors["text"], font=font(80, True))
-            teams_row(h * 0.72, 44)
+            kicker(h * 0.16 + dy, "本 场 地 图 · M A P", teal)
+            c.create_text(w / 2, h * 0.30 + dy, text=snap["map_name"] or "待定",
+                          fill=text, font=font(104, True))
+            c.create_text(w / 2, h * 0.415 + dy,
+                          text=f"BO{snap['bo']} · 第 {snap['round']} 回合",
+                          fill=muted, font=font(26, True))
+            teams_row(h * 0.615 + dy, 42)
         elif scene == "matchup":
-            c.create_text(w / 2, h * 0.16, text=f"BO{snap['bo']} 对阵介绍",
-                          fill=colors["text"], font=font(36, True))
-            teams_row(h * 0.40, 56)
-            for team, cx in (("left", w * 0.28), ("right", w * 0.72)):
+            kicker(h * 0.10 + dy, f"B O {snap['bo']} · 对 阵 介 绍")
+            teams_row(h * 0.30 + dy, 48)
+            for team, cx, color in (("left", w * 0.27, left_color),
+                                    ("right", w * 0.73, right_color)):
                 players = [p for p in snap["players"] if p["team"] == team]
+                card_w, row_h = 460 * sx, 56 * sy
+                top = h * 0.565 + dy
+                self._panel(cx - card_w / 2, top - 10 * sy, card_w,
+                            row_h * 5 + 20 * sy, "#0a141f", 16 * sx)
                 for i, p in enumerate(players):
-                    c.create_text(cx, h * 0.55 + i * 52 * sy, fill=colors["text"],
-                                  font=font(26),
-                                  text=f"{p['display'] or p['id']} · {p['agent'] or '—'}")
+                    ry = top + row_h * i + row_h / 2
+                    if i % 2 == 1:
+                        c.create_rectangle(cx - card_w / 2 + 6 * sx, ry - row_h / 2 + 3 * sy,
+                                           cx + card_w / 2 - 6 * sx, ry + row_h / 2 - 3 * sy,
+                                           fill=self._shade(panel, 1.5), outline="")
+                    c.create_rectangle(cx - card_w / 2 + 14 * sx, ry - 14 * sy,
+                                       cx - card_w / 2 + 19 * sx, ry + 14 * sy,
+                                       fill=color, outline="")
+                    c.create_text(cx - card_w / 2 + 36 * sx, ry, anchor="w",
+                                  text=p["display"] or p["id"] or f"选手{i + 1}",
+                                  fill=text, font=font(26, True))
+                    c.create_text(cx + card_w / 2 - 24 * sx, ry, anchor="e",
+                                  text=p["agent"] or "—", fill=color, font=font(24, True))
         elif scene == "pause":
-            c.create_text(w / 2, h * 0.38, text="战术暂停", fill=colors["text"],
-                          font=font(72, True))
-            c.create_text(w / 2, h * 0.54,
-                          text=f"{left_name}  {snap['left']} : {snap['right']}  {right_name}",
-                          fill=colors["text"], font=font(40, True))
+            kicker(h * 0.20 + dy, "P A U S E", gold)
+            c.create_text(w / 2, h * 0.32 + dy, text="战术暂停",
+                          fill=text, font=font(88, True))
+            # 比分牌
+            bw, bh = 760 * sx, 150 * sy
+            bx, by = w / 2 - bw / 2, h * 0.44 + dy
+            self._panel(bx, by, bw, bh, "#0a141f", 20 * sx)
+            c.create_rectangle(bx, by + bh - 6 * sy, bx + bw / 2, by + bh,
+                               fill=left_color, outline="")
+            c.create_rectangle(bx + bw / 2, by + bh - 6 * sy, bx + bw, by + bh,
+                               fill=right_color, outline="")
+            c.create_text(bx + bw * 0.22, by + bh / 2, text=left_name,
+                          fill=text, font=font(40, True))
+            c.create_text(bx + bw * 0.78, by + bh / 2, text=right_name,
+                          fill=text, font=font(40, True))
+            c.create_text(w / 2, by + bh / 2,
+                          text=f"{snap['left']} : {snap['right']}",
+                          fill=gold, font=font(64, True))
             if countdown_text:
-                c.create_text(w / 2, h * 0.66, text=countdown_text,
-                              fill="#ff4655", font=font(48, True))
+                c.create_text(w / 2, h * 0.68 + dy, text=countdown_text,
+                              fill=red, font=font(64, True))
+            c.create_text(w / 2, h * 0.775 + dy, text="请稍候，比赛马上继续",
+                          fill=muted, font=font(24))
         elif scene == "result":
-            winner = (snap["team_left"] if snap["left"] > snap["right"] else
+            winner_left = snap["left"] > snap["right"]
+            winner = (snap["team_left"] if winner_left else
                       snap["team_right"] if snap["right"] > snap["left"] else "平局")
-            c.create_text(w / 2, h * 0.18, text="赛后结算", fill=colors["text"],
-                          font=font(40, True))
-            c.create_text(w / 2, h * 0.32,
+            kicker(h * 0.09 + dy, "赛 后 结 算 · R E S U L T", gold)
+            c.create_text(w / 2, h * 0.175 + dy,
                           text=f"{left_name}  {snap['left']} : {snap['right']}  {right_name}",
-                          fill=colors["text"], font=font(56, True))
-            c.create_text(w / 2, h * 0.44, text=f"胜方：{winner}",
-                          fill="#ff4655", font=font(36, True))
-            for team, cx in (("left", w * 0.28), ("right", w * 0.72)):
+                          fill=text, font=font(66, True))
+            c.create_text(w / 2, h * 0.265 + dy, text=f"★ 胜方：{winner} ★",
+                          fill=gold, font=font(40, True))
+            for team, cx, color in (("left", w * 0.27, left_color),
+                                    ("right", w * 0.73, right_color)):
                 players = [p for p in snap["players"] if p["team"] == team]
+                card_w, row_h = 520 * sx, 58 * sy
+                top = h * 0.36 + dy
+                is_winner = (team == "left") == winner_left and snap["left"] != snap["right"]
+                self._panel(cx - card_w / 2, top - 14 * sy, card_w,
+                            row_h * 5 + 28 * sy, "#0a141f", 16 * sx,
+                            outline=gold if is_winner else "")
                 for i, p in enumerate(players):
+                    ry = top + row_h * i + row_h / 2
+                    if i % 2 == 1:
+                        c.create_rectangle(cx - card_w / 2 + 6 * sx, ry - row_h / 2 + 3 * sy,
+                                           cx + card_w / 2 - 6 * sx, ry + row_h / 2 - 3 * sy,
+                                           fill=self._shade(panel, 1.5), outline="")
                     kda = "/".join("-" if p[k] is None else str(p[k])
                                    for k in ("kills", "deaths", "assists"))
-                    c.create_text(cx, h * 0.58 + i * 48 * sy, fill=colors["text"],
-                                  font=font(24),
-                                  text=f"{p['display'] or p['id']}  KDA {kda}")
+                    c.create_text(cx - card_w / 2 + 28 * sx, ry, anchor="w",
+                                  text=p["display"] or p["id"] or f"选手{i + 1}",
+                                  fill=text, font=font(25, True))
+                    c.create_text(cx - 6 * sx, ry, anchor="e",
+                                  text=p["agent"] or "—", fill=color, font=font(22, True))
+                    c.create_text(cx + card_w / 2 - 28 * sx, ry, anchor="e",
+                                  text=f"KDA {kda}", fill=muted, font=font(23, True))
 
 
 # ---------------- 桌面程序界面 ----------------
@@ -529,47 +783,133 @@ def main():
     demo = "--demo" in sys.argv
     controller = HudController(demo=demo)
     state = controller.state
-    BG, FG, PANEL, ACCENT = "#0f1923", "#ece8e1", "#1f2d3a", "#ff4655"
+    # 深蓝黑电竞配色：瓦红主色 + 青色点缀 + 金色经济
+    ROOT_BG = "#070e16"
+    BG, FG, PANEL, ACCENT = "#0c1622", "#ece8e1", "#1a2c40", "#ff4655"
+    CARD, BORDER, MUTED, TEAL, GOLD = "#101e2e", "#243a52", "#93a7ba", "#00c4b3", "#ffd166"
+    FONT = "Microsoft YaHei"
 
     root = tk.Tk()
     root.title("VA-HUD 无畏契约自办赛 HUD" + ("（演示模式）" if demo else ""))
-    root.geometry("920x700")
-    root.configure(bg=BG)
+    root.geometry("1240x880")
+    root.minsize(1080, 760)
+    root.configure(bg=ROOT_BG)
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
     except tk.TclError:
         pass
-    style.configure("TNotebook", background=BG, borderwidth=0)
-    style.configure("TNotebook.Tab", font=("Microsoft YaHei", 12), padding=(14, 6))
+    style.configure("TNotebook", background=ROOT_BG, borderwidth=0, tabmargins=(10, 6, 10, 0),
+                    bordercolor=BORDER, lightcolor=ROOT_BG, darkcolor=ROOT_BG)
+    style.configure("Vertical.TScrollbar", background=PANEL, troughcolor="#0a141f",
+                    bordercolor=BORDER, arrowcolor=MUTED, relief="flat")
+    style.configure("TNotebook.Tab", font=(FONT, 12, "bold"), padding=(22, 9),
+                    background="#0a141f", foreground=MUTED, borderwidth=0)
+    style.map("TNotebook.Tab",
+              background=[("selected", BG), ("active", PANEL)],
+              foreground=[("selected", "#ffffff"), ("active", FG)])
     style.configure("TFrame", background=BG)
+    style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=FG,
+                    rowheight=34, font=(FONT, 12), borderwidth=0)
+    style.configure("Treeview.Heading", background="#0a141f", foreground=MUTED,
+                    font=(FONT, 11, "bold"), padding=(4, 8), relief="flat")
+    style.map("Treeview", background=[("selected", ACCENT)],
+              foreground=[("selected", "#ffffff")])
+    style.map("Treeview.Heading", background=[("active", PANEL)])
+    style.configure("TCombobox", fieldbackground="#0d1826", background=PANEL,
+                    foreground=FG, arrowcolor=MUTED, bordercolor=BORDER,
+                    lightcolor=BORDER, darkcolor=BORDER, padding=5)
+    style.map("TCombobox", fieldbackground=[("readonly", "#0d1826")],
+              foreground=[("readonly", FG)])
 
     overlay = HudOverlay(root, controller)
 
     def label(parent, text, **kw):
-        kw.setdefault("bg", BG)
+        if "bg" not in kw:
+            try:
+                kw["bg"] = parent.cget("bg")
+            except tk.TclError:
+                kw["bg"] = BG
         kw.setdefault("fg", FG)
-        kw.setdefault("font", ("Microsoft YaHei", 12))
+        kw.setdefault("font", (FONT, 12))
         return tk.Label(parent, text=text, **kw)
 
-    def button(parent, text, cmd, accent=False):
-        return tk.Button(parent, text=text, command=cmd,
-                         bg=ACCENT if accent else PANEL, fg="#fff" if accent else FG,
-                         activebackground="#2a3d4f", font=("Microsoft YaHei", 12),
-                         padx=12, pady=6)
+    BTN_STYLES = {
+        "primary": (ACCENT, "#ffffff", "#ff5f6d"),
+        "default": (PANEL, FG, "#243a52"),
+        "teal": ("#0b3d3a", "#7ef0e2", "#0f524d"),
+        "danger": ("#3a1620", "#ff9aa4", "#4d1d2a"),
+        "ghost": (CARD, MUTED, PANEL),
+    }
+
+    def button(parent, text, cmd, accent=False, kind=None, **kw):
+        kind = kind or ("primary" if accent else "default")
+        bg, fg, hover = BTN_STYLES[kind]
+        kw.setdefault("font", (FONT, 12, "bold") if kind == "primary" else (FONT, 12))
+        kw.setdefault("padx", 14)
+        kw.setdefault("pady", 7)
+        btn = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                        activebackground=hover, activeforeground="#ffffff",
+                        relief="flat", borderwidth=0, cursor="hand2",
+                        highlightthickness=1, highlightbackground=BORDER,
+                        highlightcolor=BORDER, **kw)
+        btn._base_bg, btn._hover_bg = bg, hover
+        btn.bind("<Enter>", lambda e: btn.configure(bg=btn._hover_bg))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=btn._base_bg))
+        return btn
 
     def entry(parent, width=12, value=""):
-        e = tk.Entry(parent, width=width, font=("Microsoft YaHei", 12))
+        e = tk.Entry(parent, width=width, font=(FONT, 12), bg="#0d1826", fg=FG,
+                     insertbackground=FG, relief="flat", borderwidth=0,
+                     highlightthickness=1, highlightbackground=BORDER,
+                     highlightcolor=TEAL)
         e.insert(0, str(value))
         return e
 
+    def check(parent, text, var, cmd=None):
+        return tk.Checkbutton(parent, text=text, variable=var, command=cmd,
+                              bg=CARD, fg=FG, selectcolor=PANEL,
+                              activebackground=CARD, activeforeground="#ffffff",
+                              font=(FONT, 12), cursor="hand2", borderwidth=0,
+                              highlightthickness=0)
+
+    def card(parent, title=None, pady=6):
+        """卡片式分区：带边框深色卡 + 红色小标题，返回内层容器。"""
+        outer = tk.Frame(parent, bg=CARD, highlightthickness=1,
+                         highlightbackground=BORDER)
+        outer.pack(fill="x", padx=12, pady=pady)
+        if title:
+            head = tk.Frame(outer, bg=CARD)
+            head.pack(fill="x", padx=14, pady=(10, 2))
+            tk.Frame(head, bg=ACCENT, width=4, height=16).pack(side="left", padx=(0, 8))
+            tk.Label(head, text=title, bg=CARD, fg="#ffffff",
+                     font=(FONT, 13, "bold")).pack(side="left")
+        inner = tk.Frame(outer, bg=CARD)
+        inner.pack(fill="x", padx=8, pady=(4, 10))
+        return inner
+
     status_var = tk.StringVar(value="状态：未开始识别。闲置电脑观战按住 TAB 后点「开始识别」。")
-    label(root, "VA-HUD · TAB 记分板识别（只读画面，不读内存、不自动按键）",
-          font=("Microsoft YaHei", 15, "bold")).pack(anchor="w", padx=16, pady=(12, 4))
-    label(root, "", textvariable=status_var, fg="#8b978f").pack(anchor="w", padx=16)
+    header = tk.Frame(root, bg=ROOT_BG)
+    header.pack(fill="x", padx=16, pady=(14, 2))
+    tk.Frame(header, bg=ACCENT, width=6, height=44).pack(side="left", padx=(0, 12))
+    title_box = tk.Frame(header, bg=ROOT_BG)
+    title_box.pack(side="left")
+    tk.Label(title_box, text="VA-HUD", bg=ROOT_BG, fg="#ffffff",
+             font=(FONT, 24, "bold")).pack(anchor="w")
+    tk.Label(title_box, text="无畏契约自办赛导播台 · TAB 记分板识别（只读画面，不读内存、不自动按键）",
+             bg=ROOT_BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w")
+    tk.Label(header, text="VALORANT\nDIRECTOR", bg=ROOT_BG, fg=BORDER,
+             font=(FONT, 13, "bold"), justify="right").pack(side="right")
+    status_bar = tk.Frame(root, bg="#0a141f", highlightthickness=1,
+                          highlightbackground=BORDER)
+    status_bar.pack(fill="x", padx=16, pady=(8, 4))
+    tk.Label(status_bar, text="●", bg="#0a141f", fg=TEAL,
+             font=(FONT, 12)).pack(side="left", padx=(12, 2), pady=6)
+    tk.Label(status_bar, textvariable=status_var, bg="#0a141f", fg="#c8d6e2",
+             font=(FONT, 12)).pack(side="left", pady=6)
 
     notebook = ttk.Notebook(root)
-    notebook.pack(fill="both", expand=True, padx=12, pady=10)
+    notebook.pack(fill="both", expand=True, padx=8, pady=6)
     tab_main = ttk.Frame(notebook)
     tab_roster = ttk.Frame(notebook)
     tab_hud = ttk.Frame(notebook)
@@ -577,9 +917,37 @@ def main():
     notebook.add(tab_roster, text="队名与名单")
     notebook.add(tab_hud, text="HUD 设置")
 
+    def scrollable(tab):
+        """把页签内容放进可滚动容器，窗口不够高时滚轮/滚动条查看。"""
+        canvas = tk.Canvas(tab, bg=BG, highlightthickness=0)
+        bar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def on_wheel(event):
+            if canvas.winfo_height() >= inner.winfo_reqheight():
+                return
+            delta = -1 if (event.delta > 0 or event.num == 4) else 1
+            canvas.yview_scroll(delta, "units")
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", on_wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        canvas.bind("<Button-4>", on_wheel)
+        canvas.bind("<Button-5>", on_wheel)
+        return inner
+
+    tab_main = scrollable(tab_main)
+    tab_roster = scrollable(tab_roster)
+    tab_hud = scrollable(tab_hud)
+
     # ===== 识别与控制 =====
-    btn_row = tk.Frame(tab_main, bg=BG)
-    btn_row.pack(anchor="w", padx=8, pady=8)
+    btn_row = card(tab_main, "识别控制", pady=(10, 6))
 
     def on_start():
         controller.start_capture()
@@ -602,28 +970,31 @@ def main():
             overlay.show()
             status_var.set("状态：HUD 窗口已显示，OBS 用「窗口捕获」选 VA-HUD")
 
-    for text, cmd, accent in (("▶ 开始识别", on_start, True), ("⏸ 暂停/恢复", on_pause, False),
-                              ("⏹ 停止", on_stop, False), ("显示/隐藏 HUD 窗口", on_overlay, False)):
-        button(btn_row, text, cmd, accent).pack(side="left", padx=4)
+    for text, cmd, kind in (("▶ 开始识别", on_start, "primary"), ("⏸ 暂停/恢复", on_pause, "default"),
+                            ("⏹ 停止", on_stop, "danger"), ("🖥 显示/隐藏 HUD 窗口", on_overlay, "teal")):
+        button(btn_row, text, cmd, kind=kind, font=(FONT, 13, "bold"),
+               padx=20, pady=10).pack(side="left", padx=5)
 
     # 导播台场景卡片：点选预览，Enter 播出，Esc 回待机（数字键 1-6 选场景）
     SCENE_LABELS = (("standby", "1 待机"), ("map_intro", "2 地图开场"),
                     ("matchup", "3 对阵介绍"), ("live", "4 游戏实况"),
                     ("pause", "5 暂停"), ("result", "6 赛后结算"))
-    scene_row = tk.Frame(tab_main, bg=BG)
-    scene_row.pack(anchor="w", padx=8, pady=4)
-    label(scene_row, "场景：").pack(side="left")
+    scene_row = card(tab_main, "导播台场景（数字键选预览 · Enter 播出 · Esc 回待机）")
     scene_buttons = {}
 
     def refresh_scene_buttons():
         snap = controller.snapshot()
         for scene, btn in scene_buttons.items():
             if scene == snap["scene"]:
-                btn.configure(bg=ACCENT, fg="#fff")
+                bg, fg, border = ACCENT, "#ffffff", "#ff8a94"
             elif scene == snap["preview_scene"]:
-                btn.configure(bg="#7a2430", fg="#fff")
+                bg, fg, border = "#0b3d3a", "#7ef0e2", TEAL
             else:
-                btn.configure(bg=PANEL, fg=FG)
+                bg, fg, border = PANEL, FG, BORDER
+            btn.configure(bg=bg, fg=fg, highlightbackground=border,
+                          highlightcolor=border, highlightthickness=2)
+            btn._base_bg = bg
+            btn._hover_bg = bg if scene in (snap["scene"], snap["preview_scene"]) else "#243a52"
 
     def on_preview(scene):
         state.set_preview_scene(scene)
@@ -635,11 +1006,19 @@ def main():
         refresh_scene_buttons()
         status_var.set(f"状态：已播出场景「{dict(SCENE_LABELS)[snap['scene']]}」")
 
+    scene_icons = {"standby": "◷", "map_intro": "🗺", "matchup": "⚔",
+                   "live": "▶", "pause": "⏸", "result": "🏆"}
     for scene, text in SCENE_LABELS:
-        btn = button(scene_row, text, lambda sc=scene: on_preview(sc))
-        btn.pack(side="left", padx=3)
+        num, name = text.split(" ", 1)
+        btn = button(scene_row, f"{scene_icons[scene]} {name}\n按键 {num}",
+                     lambda sc=scene: on_preview(sc), width=13, height=2,
+                     font=(FONT, 13, "bold"), pady=8)
+        btn.pack(side="left", padx=5, expand=True, fill="x")
         scene_buttons[scene] = btn
-    button(scene_row, "▶ 播出 (Enter)", on_go_live, accent=True).pack(side="left", padx=6)
+    button(scene_row, "▶ 播出\nEnter", on_go_live, kind="primary", width=13, height=2,
+           font=(FONT, 14, "bold"), pady=8).pack(side="left", padx=5, expand=True, fill="x")
+    label(tab_main, "红色 = 正在播出　·　青色 = 预览选中（按 Enter 播出）",
+          fg=MUTED, font=(FONT, 11)).pack(anchor="w", padx=26, pady=(0, 2))
     refresh_scene_buttons()
 
     def on_key(event):
@@ -658,8 +1037,7 @@ def main():
     root.bind("<KeyPress>", on_key)
 
     # 发送端 / 接收端（分机模式）
-    link_row = tk.Frame(tab_main, bg=BG)
-    link_row.pack(anchor="w", padx=8, pady=4)
+    link_row = card(tab_main, "分机模式（发送端 / 导播机）")
     receiver_var = tk.BooleanVar(value=controller.receiver_enabled)
 
     def on_receiver_toggle():
@@ -673,8 +1051,7 @@ def main():
             receiver_var.set(False)
             messagebox.showerror("开启失败", f"端口可能被占用：{exc}")
 
-    tk.Checkbutton(link_row, text="导播机接收端", variable=receiver_var, bg=BG, fg=FG,
-                   selectcolor=PANEL, command=on_receiver_toggle).pack(side="left", padx=4)
+    check(link_row, "导播机接收端", receiver_var, on_receiver_toggle).pack(side="left", padx=4)
     label(link_row, "导播机地址").pack(side="left", padx=(10, 0))
     director_entry = entry(link_row, 26, controller.config.get("director_url", ""))
     director_entry.pack(side="left", padx=3)
@@ -691,21 +1068,22 @@ def main():
         controller.stop_sender()
         status_var.set("状态：发送端已停止")
 
-    button(link_row, "启动发送端", on_sender_start).pack(side="left", padx=3)
-    button(link_row, "停止发送", on_sender_stop).pack(side="left", padx=3)
+    button(link_row, "启动发送端", on_sender_start, kind="teal").pack(side="left", padx=3)
+    button(link_row, "停止发送", on_sender_stop, kind="danger").pack(side="left", padx=3)
 
+    score_card = card(tab_main, "比分与阶段")
     score_var = tk.StringVar(value="")
-    label(tab_main, "", textvariable=score_var,
-          font=("Microsoft YaHei", 17, "bold")).pack(anchor="w", padx=12, pady=4)
+    label(score_card, "", textvariable=score_var, fg="#ffffff",
+          font=(FONT, 19, "bold")).pack(anchor="w", padx=8, pady=(2, 6))
 
-    score_row = tk.Frame(tab_main, bg=BG)
-    score_row.pack(anchor="w", padx=8, pady=2)
+    score_row = tk.Frame(score_card, bg=CARD)
+    score_row.pack(anchor="w", padx=4, pady=2)
     label(score_row, "比分（手动）：").pack(side="left")
-    for text, action in (("左队 +1", "left_plus"), ("左队 -1", "left_minus"),
-                         ("右队 +1", "right_plus"), ("右队 -1", "right_minus"),
-                         ("重置", "reset"), ("攻防互换", "swap_side"),
-                         ("撤销回合", "history_undo")):
-        button(score_row, text, lambda a=action: state.manual(a)).pack(side="left", padx=3)
+    for text, action, kind in (("左队 +1", "left_plus", "primary"), ("左队 -1", "left_minus", "default"),
+                               ("右队 +1", "right_plus", "teal"), ("右队 -1", "right_minus", "default"),
+                               ("重置", "reset", "danger"), ("攻防互换", "swap_side", "default"),
+                               ("撤销回合", "history_undo", "ghost")):
+        button(score_row, text, lambda a=action: state.manual(a), kind=kind).pack(side="left", padx=3)
     label(score_row, " BO").pack(side="left")
     bo_var = tk.StringVar(value=str(state.bo))
     ttk.Combobox(score_row, textvariable=bo_var, values=["1", "3", "5"], width=4,
@@ -713,30 +1091,34 @@ def main():
     button(score_row, "确定", lambda: (state.manual("set_bo", {"bo": int(bo_var.get())}),
                                       controller.persist_config())).pack(side="left", padx=3)
 
-    phase_row = tk.Frame(tab_main, bg=BG)
-    phase_row.pack(anchor="w", padx=8, pady=4)
+    phase_row = tk.Frame(score_card, bg=CARD)
+    phase_row.pack(anchor="w", padx=4, pady=(6, 2))
     label(phase_row, "阶段：").pack(side="left")
     for phase, text in (("buy", "购买"), ("live", "回合进行"),
                         ("round_end", "回合结束"), ("timeout", "暂停")):
         button(phase_row, text, lambda p=phase: state.set_phase(p)).pack(side="left", padx=3)
     phase_auto_var = tk.BooleanVar(value=state.phase_auto)
-    tk.Checkbutton(phase_row, text="阶段自动切换", variable=phase_auto_var, bg=BG, fg=FG,
-                   selectcolor=PANEL,
-                   command=lambda: state.set_phase(state.phase, phase_auto_var.get())
-                   ).pack(side="left", padx=8)
+    check(phase_row, "阶段自动切换", phase_auto_var,
+          lambda: state.set_phase(state.phase, phase_auto_var.get())).pack(side="left", padx=8)
 
+    table_card = card(tab_main, "10 人识别预览（点选一行可在下方修正）")
     columns = ("team", "display", "agent", "credits", "kda", "ult", "alive", "conf")
-    tree = ttk.Treeview(tab_main, columns=columns, show="headings", height=10)
+    tree = ttk.Treeview(table_card, columns=columns, show="headings", height=10)
+    tree.tag_configure("left_even", background="#132435")
+    tree.tag_configure("left_odd", background="#0f1e2e")
+    tree.tag_configure("right_even", background="#122b2a")
+    tree.tag_configure("right_odd", background="#0e2226")
+    tree.tag_configure("dead", foreground="#66788a")
     for col, title, width in (("team", "队", 50), ("display", "选手", 160),
                               ("agent", "英雄", 90), ("credits", "资金", 80),
                               ("kda", "K/D/A", 110), ("ult", "大招", 80),
                               ("alive", "存活", 60), ("conf", "置信度", 80)):
         tree.heading(col, text=title)
         tree.column(col, width=width, anchor="center")
-    tree.pack(fill="x", padx=12, pady=8)
+    tree.pack(fill="x", padx=8, pady=4)
 
-    fix = tk.Frame(tab_main, bg=BG)
-    fix.pack(anchor="w", padx=8, pady=4)
+    fix = tk.Frame(table_card, bg=CARD)
+    fix.pack(anchor="w", padx=4, pady=(6, 2))
     label(fix, "修正选中选手：展示名").pack(side="left")
     fix_display = entry(fix, 12); fix_display.pack(side="left", padx=3)
     label(fix, "英雄").pack(side="left")
@@ -748,8 +1130,7 @@ def main():
     label(fix, "大招").pack(side="left")
     fix_ult = entry(fix, 5); fix_ult.pack(side="left", padx=3)
     fix_alive = tk.BooleanVar(value=True)
-    tk.Checkbutton(fix, text="存活", variable=fix_alive, bg=BG, fg=FG,
-                   selectcolor=PANEL).pack(side="left", padx=4)
+    check(fix, "存活", fix_alive).pack(side="left", padx=4)
 
     def on_correct():
         sel = tree.selection()
@@ -778,9 +1159,8 @@ def main():
 
     button(fix, "保存修正", on_correct, accent=True).pack(side="left", padx=6)
 
-    calib = tk.Frame(tab_main, bg=BG)
-    calib.pack(anchor="w", padx=8, pady=8)
-    label(calib, "记分板区域校准（1920x1080 基准）：").pack(side="left")
+    calib = card(tab_main, "记分板区域校准")
+    label(calib, "1920×1080 基准坐标：", fg=MUTED).pack(side="left", padx=(6, 2))
     region = controller.config.get("scoreboard", {}).get("region", {})
     region_entries = {}
     for key, text in (("x", "x"), ("y", "y"), ("width", "宽"),
@@ -811,16 +1191,17 @@ def main():
 
     # ===== 队名与名单 =====
     label(tab_roster, "填好队名和 10 名选手（ID 要和游戏内一致，识别靠它匹配），点保存生效。",
-          fg="#8b978f").pack(anchor="w", padx=12, pady=8)
-    name_row = tk.Frame(tab_roster, bg=BG)
-    name_row.pack(anchor="w", padx=8, pady=4)
+          fg=MUTED).pack(anchor="w", padx=16, pady=(12, 2))
+    match_card = card(tab_roster, "对阵信息", pady=(8, 6))
+    name_row = tk.Frame(match_card, bg=CARD)
+    name_row.pack(anchor="w", padx=4, pady=3)
     label(name_row, "左队队名").pack(side="left")
     team_left_entry = entry(name_row, 16, state.team_left); team_left_entry.pack(side="left", padx=4)
     label(name_row, "右队队名").pack(side="left", padx=(12, 0))
     team_right_entry = entry(name_row, 16, state.team_right); team_right_entry.pack(side="left", padx=4)
 
-    info_row = tk.Frame(tab_roster, bg=BG)
-    info_row.pack(anchor="w", padx=8, pady=4)
+    info_row = tk.Frame(match_card, bg=CARD)
+    info_row.pack(anchor="w", padx=4, pady=3)
     label(info_row, "左队简称").pack(side="left")
     short_left_entry = entry(info_row, 10, state.team_left_short); short_left_entry.pack(side="left", padx=3)
     label(info_row, "右队简称").pack(side="left", padx=(8, 0))
@@ -846,8 +1227,8 @@ def main():
     logo_entries = {}
     for team, title, current in (("left", "左队队徽", state.team_left_logo),
                                  ("right", "右队队徽", state.team_right_logo)):
-        row = tk.Frame(tab_roster, bg=BG)
-        row.pack(anchor="w", padx=8, pady=2)
+        row = tk.Frame(match_card, bg=CARD)
+        row.pack(anchor="w", padx=4, pady=3)
         label(row, title).pack(side="left")
         e = entry(row, 52, current)
         e.pack(side="left", padx=4)
@@ -865,18 +1246,18 @@ def main():
 
     roster_entries = {"left": [], "right": []}
     roster_cfg = controller.config.get("roster", {})
-    for team, title in (("left", "左队"), ("right", "右队")):
-        label(tab_roster, title, font=("Microsoft YaHei", 13, "bold")).pack(
-            anchor="w", padx=12, pady=(10, 2))
-        head = tk.Frame(tab_roster, bg=BG)
-        head.pack(anchor="w", padx=12)
+    roster_cards = {}
+    for team, title in (("left", "左队选手"), ("right", "右队选手")):
+        roster_cards[team] = card(tab_roster, title)
+        head = tk.Frame(roster_cards[team], bg=CARD)
+        head.pack(anchor="w", padx=8)
         for text, width in (("游戏ID", 22), ("展示名", 22), ("默认英雄", 14)):
-            label(head, text, fg="#8b978f").pack(side="left", padx=2)
-            tk.Frame(head, bg=BG, width=width * 4).pack(side="left")
+            label(head, text, fg=MUTED, font=(FONT, 11, "bold")).pack(side="left", padx=2)
+            tk.Frame(head, bg=CARD, width=width * 4).pack(side="left")
         entries = roster_cfg.get(team) or []
         for slot in range(5):
-            row = tk.Frame(tab_roster, bg=BG)
-            row.pack(anchor="w", padx=12, pady=2)
+            row = tk.Frame(roster_cards[team], bg=CARD)
+            row.pack(anchor="w", padx=8, pady=2)
             item = entries[slot] if slot < len(entries) else {}
             id_e = entry(row, 22, item.get("id", "")); id_e.pack(side="left", padx=2)
             disp_e = entry(row, 22, item.get("display", "")); disp_e.pack(side="left", padx=2)
@@ -899,13 +1280,14 @@ def main():
                                  team_right_entry.get().strip() or "右队", roster)
         status_var.set("状态：队名与名单已保存")
 
-    button(tab_roster, "保存队名与名单", on_save_roster, accent=True).pack(
-        anchor="w", padx=12, pady=14)
+    button(tab_roster, "💾 保存队名与名单", on_save_roster, kind="primary",
+           font=(FONT, 13, "bold"), padx=22, pady=10).pack(anchor="w", padx=16, pady=12)
 
     # ===== HUD 设置 =====
     preset = merged_preset(state.presets.get(state.active_preset, {}))
-    preset_row = tk.Frame(tab_hud, bg=BG)
-    preset_row.pack(anchor="w", padx=8, pady=8)
+    hud_card = card(tab_hud, "预设与组件", pady=(10, 6))
+    preset_row = tk.Frame(hud_card, bg=CARD)
+    preset_row.pack(anchor="w", padx=4, pady=3)
     label(preset_row, "预设：").pack(side="left")
     preset_var = tk.StringVar(value=state.active_preset)
     preset_box = ttk.Combobox(preset_row, textvariable=preset_var, width=18,
@@ -915,17 +1297,16 @@ def main():
     preset_name_entry.pack(side="left", padx=4)
 
     comp_vars = {}
-    comp_row = tk.Frame(tab_hud, bg=BG)
-    comp_row.pack(anchor="w", padx=8, pady=2)
+    comp_row = tk.Frame(hud_card, bg=CARD)
+    comp_row.pack(anchor="w", padx=4, pady=3)
     label(comp_row, "组件：").pack(side="left")
     for name, (title, _w, _h) in COMPONENTS.items():
         var = tk.BooleanVar(value=preset["components"][name].get("visible", True))
         comp_vars[name] = var
-        tk.Checkbutton(comp_row, text=title, variable=var, bg=BG, fg=FG,
-                       selectcolor=PANEL).pack(side="left", padx=3)
+        check(comp_row, title, var).pack(side="left", padx=3)
 
-    color_row = tk.Frame(tab_hud, bg=BG)
-    color_row.pack(anchor="w", padx=8, pady=6)
+    color_row = tk.Frame(hud_card, bg=CARD)
+    color_row.pack(anchor="w", padx=4, pady=3)
     label(color_row, "颜色：").pack(side="left")
     color_buttons = {}
     for key, title in (("attack", "进攻"), ("defense", "防守"),
@@ -935,34 +1316,36 @@ def main():
             if chosen:
                 preset["colors"][k] = chosen
                 color_buttons[k].configure(bg=chosen)
-        btn = tk.Button(color_row, text=title, command=pick, width=8,
-                        bg=preset["colors"][key], fg="#fff",
-                        font=("Microsoft YaHei", 11))
+        btn = tk.Button(color_row, text=title, command=pick, width=9, cursor="hand2",
+                        bg=preset["colors"][key],
+                        fg="#0f1923" if key == "text" else "#ffffff",
+                        relief="flat", borderwidth=0,
+                        highlightthickness=1, highlightbackground=BORDER, pady=5,
+                        font=(FONT, 11, "bold"))
         btn.pack(side="left", padx=3)
         color_buttons[key] = btn
 
-    scale_row = tk.Frame(tab_hud, bg=BG)
-    scale_row.pack(anchor="w", padx=8, pady=2)
+    scale_row = tk.Frame(hud_card, bg=CARD)
+    scale_row.pack(anchor="w", padx=4, pady=3)
     label(scale_row, "字号倍率").pack(side="left")
     font_scale_var = tk.DoubleVar(value=float(preset.get("font_scale", 1.0)))
     tk.Spinbox(scale_row, from_=0.6, to=1.8, increment=0.1, width=6,
-               textvariable=font_scale_var).pack(side="left", padx=4)
+               textvariable=font_scale_var, bg="#0d1826", fg=FG, relief="flat",
+               borderwidth=0, highlightthickness=1, highlightbackground=BORDER,
+               buttonbackground=PANEL, font=(FONT, 12)).pack(side="left", padx=4)
     label(scale_row, "透明度").pack(side="left", padx=(12, 0))
     opacity_var = tk.DoubleVar(value=float(preset.get("opacity", 0.95)))
     tk.Scale(scale_row, from_=0.3, to=1.0, resolution=0.05, orient="horizontal",
-             variable=opacity_var, bg=BG, fg=FG, length=140,
-             highlightthickness=0).pack(side="left", padx=4)
+             variable=opacity_var, bg=CARD, fg=MUTED, length=220, sliderlength=26, troughcolor="#0d1826",
+             activebackground=ACCENT, highlightthickness=0).pack(side="left", padx=4)
     collapse_var = tk.BooleanVar(value=bool(preset.get("auto_collapse", True)))
-    tk.Checkbutton(scale_row, text="回合中自动收缩", variable=collapse_var,
-                   bg=BG, fg=FG, selectcolor=PANEL).pack(side="left", padx=8)
+    check(scale_row, "回合中自动收缩", collapse_var).pack(side="left", padx=8)
 
-    output_row = tk.Frame(tab_hud, bg=BG)
-    output_row.pack(anchor="w", padx=8, pady=4)
+    output_row = tk.Frame(hud_card, bg=CARD)
+    output_row.pack(anchor="w", padx=4, pady=3)
     click_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(output_row, text="HUD 窗口点击穿透（Windows）", variable=click_var,
-                   bg=BG, fg=FG, selectcolor=PANEL,
-                   command=lambda: overlay.set_click_through(click_var.get())
-                   ).pack(side="left", padx=4)
+    check(output_row, "HUD 窗口点击穿透（Windows）", click_var,
+          lambda: overlay.set_click_through(click_var.get())).pack(side="left", padx=4)
     http_var = tk.BooleanVar(value=controller.http_enabled)
     http_status = tk.StringVar(value="")
 
@@ -976,34 +1359,50 @@ def main():
             http_var.set(False)
             messagebox.showerror("开启失败", f"端口可能被占用：{exc}")
 
-    tk.Checkbutton(output_row, text="开启 HTTP 浏览器源（可选）", variable=http_var,
-                   bg=BG, fg=FG, selectcolor=PANEL,
-                   command=on_http_toggle).pack(side="left", padx=8)
-    label(output_row, "", textvariable=http_status, fg="#8b978f").pack(side="left", padx=4)
+    check(output_row, "开启 HTTP 浏览器源（可选）", http_var,
+          on_http_toggle).pack(side="left", padx=8)
+    label(output_row, "", textvariable=http_status, fg=MUTED).pack(side="left", padx=4)
     if controller.http_enabled:
         http_status.set(f"OBS 浏览器源：{controller.http_url()}")
 
-    label(tab_hud, "布局预览（拖拽组件方块调整位置，1920x1080 缩放一半）：",
-          fg="#8b978f").pack(anchor="w", padx=12, pady=(8, 2))
-    layout = tk.Canvas(tab_hud, width=960, height=420, bg="#16222e",
-                       highlightthickness=1, highlightbackground=PANEL)
-    layout.pack(padx=12, pady=4)
+    layout_card = card(tab_hud, "布局预览（拖拽组件方块调整位置 · 1920×1080 缩放一半）")
+    layout = tk.Canvas(layout_card, width=960, height=540, bg="#0a141f",
+                       highlightthickness=1, highlightbackground=BORDER)
+    layout.pack(padx=8, pady=4)
     LAYOUT_SCALE = 0.5
     layout_items = {}
 
     def draw_layout():
         layout.delete("all")
+        for gx in range(0, 961, 120):  # 网格
+            layout.create_line(gx, 0, gx, 540, fill="#132435")
+        for gy in range(0, 541, 108):
+            layout.create_line(0, gy, 960, gy, fill="#132435")
+        layout.create_text(480, 270, text="1920 × 1080", fill="#1d3249",
+                           font=(FONT, 30, "bold"))
+        comp_colors = {"matchbar": ACCENT, "left_panel": "#ff8a94",
+                       "right_panel": TEAL, "economy": GOLD,
+                       "round_history": "#7ef0e2", "banner": "#ffb3ba"}
         for name, (title, w, h) in COMPONENTS.items():
             comp = preset["components"][name]
             x, y = comp["x"] * LAYOUT_SCALE, comp["y"] * LAYOUT_SCALE
-            rect = layout.create_rectangle(
-                x, y, x + w * LAYOUT_SCALE, y + h * LAYOUT_SCALE,
-                fill="#24384a" if comp_vars[name].get() else "#1a2836",
-                outline=ACCENT if name == "matchbar" else "#4a6076", width=2)
-            text = layout.create_text(x + 8, y + 12, anchor="w", text=title,
-                                      fill=FG, font=("Microsoft YaHei", 11))
-            layout_items[rect] = name
-            layout_items[text] = name
+            bw, bh = w * LAYOUT_SCALE, h * LAYOUT_SCALE
+            on = comp_vars[name].get()
+            cut = 10
+            rect = layout.create_polygon(
+                x, y, x + bw - cut, y, x + bw, y + cut, x + bw, y + bh,
+                x + cut, y + bh, x, y + bh - cut,
+                fill="#1d3249" if on else "#101c29",
+                outline=comp_colors.get(name, BORDER) if on else BORDER,
+                width=2 if on else 1)
+            bar = layout.create_rectangle(x, y, x + bw, y + 4,
+                                          fill=comp_colors.get(name, BORDER) if on else BORDER,
+                                          outline="")
+            text = layout.create_text(x + 10, y + 18, anchor="w", text=title,
+                                      fill="#ffffff" if on else MUTED,
+                                      font=(FONT, 12, "bold"))
+            for item in (rect, bar, text):
+                layout_items[item] = name
 
     drag_state = {"name": None, "dx": 0, "dy": 0}
 
@@ -1080,12 +1479,12 @@ def main():
 
     button(preset_row, "切换", on_apply_preset).pack(side="left", padx=3)
     button(preset_row, "保存预设", on_save_preset, accent=True).pack(side="left", padx=3)
-    button(preset_row, "删除", on_delete_preset).pack(side="left", padx=3)
+    button(preset_row, "删除", on_delete_preset, kind="danger").pack(side="left", padx=3)
     for var in comp_vars.values():
         var.trace_add("write", lambda *_: draw_layout())
 
-    label(root, "OBS：添加「窗口捕获」选 VA-HUD 窗口，放在游戏画面上方；比分在左侧手动加减。",
-          fg="#8b978f").pack(anchor="w", padx=16, pady=(0, 10))
+    label(root, "OBS：添加「窗口捕获」选 VA-HUD 窗口，放在游戏画面上方；比分手动加减，识别不准可在表格里修正。",
+          bg=ROOT_BG, fg=MUTED, font=(FONT, 11)).pack(anchor="w", padx=18, pady=(2, 10))
 
     def refresh():
         snap = controller.snapshot()
@@ -1100,7 +1499,9 @@ def main():
         for i, p in enumerate(snap["players"]):
             kda = "/".join("-" if p[k] is None else str(p[k])
                            for k in ("kills", "deaths", "assists"))
-            tree.insert("", "end", iid=str(i), values=(
+            tag = f"{p['team']}_{'even' if i % 2 == 0 else 'odd'}"
+            tags = (tag, "dead") if not p["alive"] else (tag,)
+            tree.insert("", "end", iid=str(i), tags=tags, values=(
                 "左" if p["team"] == "left" else "右", p["display"], p["agent"] or "—",
                 "—" if p["credits"] is None else p["credits"], kda,
                 "—" if p["ult_points"] is None else f"{p['ult_points']}/{p['ult_max']}",
