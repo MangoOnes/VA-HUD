@@ -48,22 +48,36 @@
   .prow .pid { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .prow .credits { color:#ffd76a; font-variant-numeric:tabular-nums; min-width:52px; text-align:right; }
   .prow .kda { color:#aeb8b0; font-variant-numeric:tabular-nums; min-width:74px; text-align:right; }
-  .prow .ult { min-width:44px; text-align:right; font-variant-numeric:tabular-nums; }
-  .prow .ult.ready { color:#ff4655; font-weight:800; }
+  .prow .ult { min-width:86px; text-align:right; font-variant-numeric:tabular-nums;
+               display:flex; justify-content:flex-end; gap:5px; align-items:center; }
+  .prow .ult .pip { width:9px; height:9px; transform:rotate(45deg); background:#33465c; }
+  .prow .ult .pip.on { background:#ffd166; }
+  .prow .ult .ready-badge { background:#ff4655; color:#fff; font-weight:800;
+               font-size:13px; padding:2px 10px;
+               clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%); }
+  .prow .dead-badge { color:#ff8a94; font-size:13px; font-weight:700;
+               border:1px solid #7a2430; background:#2a1218; padding:1px 8px; }
+  .players h3 .eco { float:right; color:#ffd76a; font-size:15px; letter-spacing:0; }
   .alive-dot { width:9px; height:9px; border-radius:50%; background:#3ddc84; flex:none; }
   .prow.dead .alive-dot { background:#555; }
 
   /* 紧凑模式（回合进行中自动收缩）：面板只留英雄+存活，经济条隐藏 */
   body.compact .players { width:150px; }
+  #left_panel { transition:all .6s ease; } #right_panel { transition:all .6s ease; }
+  body.compact #left_panel { transform:translateX(-110%); opacity:0; }
+  body.compact #right_panel { transform:translateX(110%); opacity:0; }
   body.compact .prow .pid, body.compact .prow .credits,
   body.compact .prow .kda, body.compact .prow .ult { display:none; }
   body.compact #economy { opacity:0; transform:translateY(24px); pointer-events:none; }
 
-  #economy { display:flex; gap:0; background:var(--panel); font-size:19px;
-             padding:10px 26px; letter-spacing:1px;
+  #economy { display:flex; align-items:center; gap:18px; background:var(--panel);
+             font-size:19px; padding:12px 26px; letter-spacing:1px; width:620px;
+             box-sizing:border-box;
              clip-path:polygon(14px 0,calc(100% - 14px) 0,100% 100%,0 100%); }
   #economy b { color:#ffd76a; font-variant-numeric:tabular-nums; }
-  #economy .sep { margin:0 20px; color:#768079; }
+  #economy .bar { flex:1; height:14px; display:flex; background:#0a141f; }
+  #economy .bar .fill-l { transition:width .6s ease; }
+  #economy .bar .fill-r { flex:1; transition:all .6s ease; }
 
   #round_history { display:flex; gap:5px; align-items:center; background:rgba(15,25,35,.7);
                    padding:7px 14px; }
@@ -93,9 +107,9 @@
 <div class="comp players" id="right_panel"><h3 id="rightTitle">右队</h3><div id="rightRows"></div></div>
 
 <div class="comp" id="economy">
-  <span id="ecoLeftName">左队</span>&nbsp;经济 <b id="ecoLeft">0</b>
-  <span class="sep">|</span>
-  <span id="ecoRightName">右队</span>&nbsp;经济 <b id="ecoRight">0</b>
+  <b id="ecoLeft">0</b>
+  <div class="bar"><div class="fill-l" id="ecoBarL"></div><div class="fill-r" id="ecoBarR"></div></div>
+  <b id="ecoRight">0</b>
 </div>
 
 <div class="comp" id="round_history"><span class="label">回合</span><span id="historyDots"></span></div>
@@ -138,15 +152,19 @@
 
   function playerRow(p, color) {
     const kda = [p.kills, p.deaths, p.assists].map(v => v == null ? '-' : v).join('/');
-    const ultReady = p.ult_points != null && p.ult_max && p.ult_points >= p.ult_max;
+    const ultMax = Math.max(1, p.ult_max || 7);
+    const ultReady = p.ult_points != null && p.ult_points >= ultMax;
+    let ultHtml;
+    if (p.alive === false) ultHtml = '<span class="dead-badge">已阵亡</span>';
+    else if (ultReady) ultHtml = '<span class="ready-badge">大招就绪</span>';
+    else ultHtml = Array.from({length: ultMax}, (_, i) =>
+      `<span class="pip ${p.ult_points != null && i < p.ult_points ? 'on' : ''}"></span>`).join('');
     return `<div class="prow ${p.alive === false ? 'dead' : ''}">
       <span class="alive-dot"></span>
-      <span class="agent" style="color:${color}">${p.agent || '—'}</span>
-      <span class="pid">${p.display || p.id || '—'}</span>
-      <span class="credits">${p.credits == null ? '—' : '¤' + p.credits}</span>
-      <span class="kda">${kda}</span>
-      <span class="ult ${ultReady ? 'ready' : ''}">${p.ult_points == null ? '—' :
-        '◆' + p.ult_points + '/' + (p.ult_max || 7)}</span></div>`;
+      <span class="pid"><b>${p.display || p.id || '—'}</b><br>
+        <small style="color:#93a7ba">${p.agent || '—'} · 资金 ${p.credits == null ? '—' : p.credits}</small></span>
+      <span class="kda">KDA ${kda}</span>
+      <span class="ult">${ultHtml}</span></div>`;
   }
 
   function render(d) {
@@ -168,8 +186,8 @@
     setScore($('scoreRight'), d.right, 'right');
     $('meta').textContent =
       `第 ${d.round} 回合 · BO${d.bo || 3}${d.map_name ? ' · ' + d.map_name : ''} · ${PHASE_LABEL[d.phase] || ''}`;
-    $('leftTitle').textContent = d.team_left;
-    $('rightTitle').textContent = d.team_right;
+    $('leftTitle').innerHTML = `${d.team_left_short || d.team_left}<span class="eco">经济 ${(d.economy || {}).left ?? 0}</span>`;
+    $('rightTitle').innerHTML = `${d.team_right_short || d.team_right}<span class="eco">经济 ${(d.economy || {}).right ?? 0}</span>`;
     $('leftTitle').style.color = colorL;
     $('rightTitle').style.color = colorR;
     const players = d.players || [];
@@ -177,12 +195,15 @@
       .map(p => playerRow(p, colorL)).join('');
     $('rightRows').innerHTML = players.filter(p => p.team === 'right')
       .map(p => playerRow(p, colorR)).join('');
-    $('ecoLeftName').textContent = d.team_left;
-    $('ecoRightName').textContent = d.team_right;
-    $('ecoLeft').textContent = (d.economy || {}).left ?? 0;
-    $('ecoRight').textContent = (d.economy || {}).right ?? 0;
-    $('historyDots').innerHTML = (d.round_history || []).map(
-      r => `<span class="dot" style="display:inline-block;background:${r === 'L' ? colorL : colorR}"></span>`
+    const ecoL = (d.economy || {}).left ?? 0, ecoR = (d.economy || {}).right ?? 0;
+    $('ecoLeft').textContent = ecoL;
+    $('ecoRight').textContent = ecoR;
+    $('ecoBarL').style.width = (ecoL / Math.max(1, ecoL + ecoR) * 100) + '%';
+    $('ecoBarL').style.background = colorL;
+    $('ecoBarR').style.background = colorR;
+    $('historyDots').innerHTML = (d.round_history || []).map((r, i) =>
+      (i === 12 ? '<span style="display:inline-block;width:2px;height:16px;background:#46586c;vertical-align:middle;margin:0 3px"></span>' : '') +
+      `<span class="dot" style="display:inline-block;background:${r === 'L' ? colorL : colorR};${i === (d.round_history.length - 1) ? 'outline:2px solid #ece8e1' : ''}"></span>`
     ).join(' ');
     // 自动收缩：购买/暂停/回合结束展开；回合进行中超过延迟后收缩
     const compact = d.phase === 'live' &&
