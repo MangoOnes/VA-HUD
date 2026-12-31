@@ -1,22 +1,13 @@
-"""无畏契约直播 HUD v2：屏幕识别 + OBS 叠加层 + 可视化编辑器。
+"""VA-HUD 核心：TAB 记分板识别 + 状态 + 可选 HTTP 浏览器源。
 
-方案A「顶部比分条识别」：截顶部左右比分小区域识别数字。
-方案B「TAB 记分板全量识别」：闲置电脑观战按住 TAB（人工/物理按住），
-程序只读画面识别 10 名选手 ID/英雄/资金/KDA/大招/存活与比分。
-只看屏幕画面：不读内存、不调用游戏接口、不自动按键、不碰反作弊。
+闲置电脑以观战席进入对局、由人/物理方式按住 TAB 显示记分板，
+程序只读画面识别 10 名选手 ID/英雄/资金/KDA/大招/存活。
+不读内存、不调用游戏接口、不自动按键、不碰反作弊。
+比分由导播在桌面程序里手动加减（记分板不含大比分）。
 
-用法：
-  python app.py                 # 可视化程序（推荐）：点选方案、开始/暂停、预览、修正
-  python main.py                # 命令行：按 config 的 scheme 运行 + HTTP 服务
-  python main.py --scheme B     # 命令行指定方案B
-  python main.py --demo         # 不截屏，只起服务手动改分（先验证 OBS 叠加层）
-  python main.py --image a.png  # 对一张截图按 config 区域识别比分一次并打印
-  python main.py --scoreboard-image a.png  # 对一张 TAB 记分板截图识别一次并打印
-  python main.py --capture-once # 截一次比分区域存为 debug_left.png / debug_right.png
-
-OBS 浏览器源：http://127.0.0.1:8765/  控制页：/control  HUD编辑器：/editor
-手动兜底：控制页按钮；或本窗口按键（Windows）：1/2 左队加/减分，3/4 右队加/减分，
-          r 重置，p 暂停/恢复自动识别，q 退出。
+桌面程序入口是 app.py（打包为 VA-HUD.exe）。本文件也可命令行运行：
+  python main.py --demo                      # 不截屏，只起 HTTP 服务
+  python main.py --scoreboard-image a.png    # 对一张 TAB 截图识别一次
 """
 import argparse
 import json
@@ -25,20 +16,24 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
-from recognizer import ScoreRecognizer  # noqa: E402
+from paths import data_path, ensure_config, resource_path  # noqa: E402
+
+PRESETS_PATH = data_path("presets.json")
 
 
 def load_config():
-    path = os.path.join(BASE_DIR, "config.json")
-    with open(path, "r", encoding="utf-8") as f:
+    with open(ensure_config(), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-PRESETS_PATH = os.path.join(BASE_DIR, "presets.json")
+def save_config(config):
+    with open(data_path("config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=1)
 
 
 def load_presets_file():
@@ -56,32 +51,18 @@ def save_presets_file(presets, active_preset):
 
 
 class ScoreState:
-    """比分状态 + 容错逻辑。
-
-    容错规则：
-    - 候选比分需连续 confirm_frames 帧一致才可能被接受；
-    - 正常变化（某一边 +1）确认后立即接受；
-    - 跳变（总分一次涨 2 以上，可能是漏检）需 3 倍确认帧数才接受；
-    - 比分下降不自动接受（多半是误识别），唯一例外是双双归零（新对局），需长确认；
-    - 识别失败（None）保持上次值，不清零。
-    """
+    """比赛状态：比分（手动）、选手表（识别+手动修正）、阶段、HUD 预设。"""
 
     def __init__(self, config):
         self.lock = threading.Lock()
+        self.config = config
         self.left = 0
         self.right = 0
         self.team_left = config.get("team_left_name", "进攻方")
         self.team_right = config.get("team_right_name", "防守方")
-        self.confirm_frames = int(config.get("confirm_frames", 3))
         self.max_score = int(config.get("max_score", 15))
         self.auto_paused = False
-        self.source = "init"  # auto / manual / init
         self.updated_at = time.time()
-        self._candidate = None
-        self._candidate_count = 0
-        # ---- v2 扩展：方案/选手/阶段/预设/回合历史 ----
-        self.config = config
-        self.scheme = str(config.get("scheme", "A")).upper()
         match = config.get("match", {})
         self.bo = int(match.get("bo", 3))
         self.map_name = match.get("map_name", "")
@@ -95,42 +76,49 @@ class ScoreState:
         self.round_end_seconds = float(phase_cfg.get("round_end_seconds", 7))
         self.live_collapse_delay = float(phase_cfg.get("live_collapse_delay_seconds", 5))
         hud_cfg = config.get("hud", {})
-        self.presets = hud_cfg.get("presets", {})
+        self.presets = dict(hud_cfg.get("presets", {}))
         self.active_preset = hud_cfg.get("active_preset", "")
-        # presets.json（编辑器保存）优先于 config 内预设
         saved = load_presets_file()
         if saved:
             self.presets.update(saved.get("presets", {}))
             self.active_preset = saved.get("active_preset", self.active_preset)
-        roster = config.get("roster", {})
         self.players = []
+        self.apply_roster(config.get("roster", {}))
+        # ---- 导播台：场景 / 对阵信息 / 倒计时 ----
+        self.scene = "standby"        # 当前播出场景
+        self.preview_scene = "live"   # 预览场景（Enter 播出）
+        self.team_left_short = config.get("team_left_short", "")
+        self.team_right_short = config.get("team_right_short", "")
+        self.team_left_logo = config.get("team_left_logo", "")
+        self.team_right_logo = config.get("team_right_logo", "")
+        self.countdown_end = None     # epoch 秒，None 表示未开启
+
+    def apply_roster(self, roster):
+        """按名单重建/更新选手表（保留已识别的数值字段）。"""
+        old = {(p["team"], p["slot"]): p for p in self.players} if self.players else {}
+        players = []
         for team in ("left", "right"):
+            entries = roster.get(team) or []
             for slot in range(5):
-                entry = (roster.get(team) or [{}] * 5)[slot] if slot < len(roster.get(team) or []) else {}
-                self.players.append({
+                entry = entries[slot] if slot < len(entries) else {}
+                prev = old.get((team, slot), {})
+                players.append({
                     "team": team, "slot": slot,
-                    "id": entry.get("id", ""), "display": entry.get("display", entry.get("id", "")),
-                    "agent": entry.get("agent", ""), "credits": None,
-                    "kills": None, "deaths": None, "assists": None,
-                    "ult_points": None, "ult_max": 7, "alive": True,
-                    "confidence": 0.0, "source": "roster",
+                    "id": entry.get("id", prev.get("id", "")),
+                    "display": entry.get("display", entry.get("id", prev.get("display", ""))),
+                    "agent": entry.get("agent", prev.get("agent", "")),
+                    "credits": prev.get("credits"), "kills": prev.get("kills"),
+                    "deaths": prev.get("deaths"), "assists": prev.get("assists"),
+                    "ult_points": prev.get("ult_points"), "ult_max": prev.get("ult_max", 7),
+                    "alive": prev.get("alive", True),
+                    "confidence": prev.get("confidence", 0.0),
+                    "source": prev.get("source", "roster"),
                 })
+        self.players = players
 
     def snapshot(self):
         with self.lock:
             return self.snapshot_unlocked()
-
-    def _apply(self, left, right, source, old=None):
-        old_left, old_right = old if old is not None else (self.left, self.right)
-        self.left, self.right = left, right
-        if (left, right) == (0, 0):
-            self.round_history = []
-        else:
-            self._on_score_change(old_left, old_right)
-        self.source = source
-        self.updated_at = time.time()
-        self._candidate, self._candidate_count = None, 0
-        write_score_file(self.snapshot_unlocked())
 
     def snapshot_unlocked(self):
         return {
@@ -138,11 +126,8 @@ class ScoreState:
             "team_left": self.team_left, "team_right": self.team_right,
             "round": min(self.left + self.right + 1, 2 * self.max_score),
             "rounds_played": self.left + self.right,
-            "auto_paused": self.auto_paused, "source": self.source,
-            "updated_at": self.updated_at,
-            # v2
-            "scheme": self.scheme, "bo": self.bo, "map_name": self.map_name,
-            "left_side": self.left_side,
+            "auto_paused": self.auto_paused, "updated_at": self.updated_at,
+            "bo": self.bo, "map_name": self.map_name, "left_side": self.left_side,
             "round_history": list(self.round_history),
             "phase": self.phase, "phase_auto": self.phase_auto,
             "phase_elapsed": round(time.time() - self.phase_since, 1),
@@ -152,12 +137,17 @@ class ScoreState:
             "economy": {
                 team: sum(p["credits"] or 0 for p in self.players if p["team"] == team)
                 for team in ("left", "right")},
+            "scene": self.scene, "preview_scene": self.preview_scene,
+            "team_left_short": self.team_left_short,
+            "team_right_short": self.team_right_short,
+            "team_left_logo": self.team_left_logo,
+            "team_right_logo": self.team_right_logo,
+            "countdown_remaining": (None if self.countdown_end is None else
+                                    max(0, int(round(self.countdown_end - time.time())))),
             "active_preset": self.active_preset,
             "preset": self.presets.get(self.active_preset, {}),
             "preset_names": sorted(self.presets.keys()),
         }
-
-    # ---- v2：阶段状态机 / 选手 / 预设 ----
 
     def set_phase(self, phase, auto=None):
         if phase not in ("buy", "live", "round_end", "timeout"):
@@ -171,7 +161,7 @@ class ScoreState:
             return self.snapshot_unlocked()
 
     def tick_phase(self):
-        """自动阶段推进：buy 计时到 -> live；round_end 计时到 -> buy。timeout 不自动走。"""
+        """自动阶段推进：buy 计时到 -> live；round_end 计时到 -> buy。"""
         if not self.phase_auto:
             return
         elapsed = time.time() - self.phase_since
@@ -181,7 +171,6 @@ class ScoreState:
             self.set_phase("buy")
 
     def _on_score_change(self, old_left, old_right):
-        """比分变化时记录回合历史并切到 round_end（调用方需持锁）。"""
         if self.left > old_left:
             self.round_history.append("L")
         elif self.right > old_right:
@@ -194,7 +183,6 @@ class ScoreState:
             self.phase_since = time.time()
 
     def update_players(self, records, source="auto"):
-        """把方案B识别结果（ScoreboardTracker 输出）合并进选手表。"""
         with self.lock:
             for rec in records[:10]:
                 idx = (0 if rec["team"] == "left" else 5) + rec["slot"]
@@ -212,7 +200,6 @@ class ScoreState:
             return self.snapshot_unlocked()
 
     def correct_player(self, team, slot, fields):
-        """手动修正一名选手（控制页/app 入口），字段白名单校验。"""
         allowed = {"display", "agent", "credits", "kills", "deaths",
                    "assists", "ult_points", "ult_max", "alive", "id"}
         with self.lock:
@@ -256,36 +243,81 @@ class ScoreState:
                 self.updated_at = time.time()
             return self.snapshot_unlocked()
 
-    def feed_recognition(self, left, right):
-        """喂入一帧识别结果（任一为 None 表示该边识别失败）。返回是否更新了比分。"""
-        if left is None or right is None:
-            return False
+    def delete_preset(self, name):
         with self.lock:
-            if self.auto_paused:
-                return False
-            if (left, right) == (self.left, self.right):
-                self._candidate, self._candidate_count = None, 0
-                return False
-            if (left, right) == self._candidate:
-                self._candidate_count += 1
-            else:
-                self._candidate, self._candidate_count = (left, right), 1
+            if name in self.presets and len(self.presets) > 1:
+                del self.presets[name]
+                if self.active_preset == name:
+                    self.active_preset = sorted(self.presets)[0]
+                save_presets_file(self.presets, self.active_preset)
+                self.updated_at = time.time()
+            return self.snapshot_unlocked()
 
-            dl, dr = left - self.left, right - self.right
-            if (dl, dr) in ((1, 0), (0, 1)):
-                need = self.confirm_frames
-            elif dl >= 0 and dr >= 0 and dl + dr >= 2:
-                need = self.confirm_frames * 3  # 跳变：更长确认
-            elif (left, right) == (0, 0):
-                need = self.confirm_frames * 4  # 新对局归零：最长确认
-            else:
-                return False  # 下降等不合理变化：永不自动接受
+    SCENES = ("standby", "map_intro", "matchup", "live", "pause", "result")
 
-            if self._candidate_count >= need:
-                self._apply(left, right, "auto")
-                print(f"[auto] 比分更新 {left} : {right}")
-                return True
+    def set_preview_scene(self, scene):
+        if scene in self.SCENES:
+            with self.lock:
+                self.preview_scene = scene
+                self.updated_at = time.time()
+        return self.snapshot()
+
+    def go_live(self):
+        """把预览场景切到播出。"""
+        with self.lock:
+            self.scene = self.preview_scene
+            self.updated_at = time.time()
+            return self.snapshot_unlocked()
+
+    def set_scene(self, scene):
+        if scene in self.SCENES:
+            with self.lock:
+                self.scene = scene
+                self.preview_scene = scene
+                self.updated_at = time.time()
+        return self.snapshot()
+
+    def set_match_info(self, info):
+        with self.lock:
+            for key in ("team_left_short", "team_right_short",
+                        "team_left_logo", "team_right_logo", "map_name"):
+                if key in (info or {}):
+                    setattr(self, key, str(info[key])[:200])
+            if "countdown_seconds" in (info or {}):
+                seconds = info["countdown_seconds"]
+                self.countdown_end = (None if seconds in (None, "")
+                                      else time.time() + max(0, float(seconds)))
+            self.updated_at = time.time()
+            return self.snapshot_unlocked()
+
+    def apply_remote(self, payload):
+        """接收发送端数据：players 列表必填，score/phase 可选。返回是否接受。"""
+        if not isinstance(payload, dict) or not isinstance(payload.get("players"), list):
             return False
+        records = []
+        for rec in payload["players"][:10]:
+            if not isinstance(rec, dict):
+                continue
+            team = rec.get("team") if rec.get("team") in ("left", "right") else "left"
+            try:
+                slot = max(0, min(4, int(rec.get("slot", 0))))
+            except (TypeError, ValueError):
+                continue
+            records.append({**rec, "team": team, "slot": slot})
+        if not records:
+            return False
+        if not self.auto_paused:
+            self.update_players(records, source="remote")
+        score = payload.get("score")
+        if isinstance(score, dict) and not self.auto_paused:
+            try:
+                self.manual("set", {"left": int(score["left"]),
+                                    "right": int(score["right"])})
+            except (KeyError, TypeError, ValueError):
+                pass
+        if payload.get("phase") in ("buy", "live", "round_end", "timeout"):
+            self.set_phase(payload["phase"])
+        return True
 
     def manual(self, action, value=None):
         with self.lock:
@@ -300,6 +332,7 @@ class ScoreState:
                 self.right = max(self.right - 1, 0)
             elif action == "reset":
                 self.left = self.right = 0
+                self.round_history = []
             elif action == "set" and value:
                 self.left = max(0, min(int(value.get("left", self.left)), self.max_score))
                 self.right = max(0, min(int(value.get("right", self.right)), self.max_score))
@@ -325,23 +358,24 @@ class ScoreState:
                     self.round_history.pop()
             else:
                 return self.snapshot_unlocked()
-            self._apply(self.left, self.right, "manual", old=old_score)
-            print(f"[manual] {action} -> {self.left} : {self.right}"
-                  f"{'（自动识别已暂停）' if self.auto_paused else ''}")
+            if (self.left, self.right) != old_score and action != "reset":
+                self._on_score_change(*old_score)
+            self.updated_at = time.time()
+            write_score_file(self.snapshot_unlocked())
             return self.snapshot_unlocked()
 
 
 def write_score_file(data):
     try:
-        with open(os.path.join(BASE_DIR, "score.json"), "w", encoding="utf-8") as f:
+        with open(data_path("score.json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
     except OSError:
         pass
 
 
-# ---------------- HTTP 服务 ----------------
+# ---------------- 可选 HTTP 浏览器源（默认关，桌面程序设置里开启） ----------------
 
-def make_handler(state):
+def make_handler(state, ingest_token=""):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -356,22 +390,15 @@ def make_handler(state):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, name, content_type):
-            path = os.path.join(BASE_DIR, name)
-            if not os.path.isfile(path):
-                self._send("not found", "text/plain; charset=utf-8", 404)
-                return
-            with open(path, "rb") as f:
-                self._send(f.read(), content_type)
-
         def do_GET(self):
             route = self.path.split("?")[0]
             if route in ("/", "/hud.html"):
-                self._send_file("hud.html", "text/html; charset=utf-8")
-            elif route in ("/control", "/control.html"):
-                self._send_file("control.html", "text/html; charset=utf-8")
-            elif route in ("/editor", "/editor.html"):
-                self._send_file("editor.html", "text/html; charset=utf-8")
+                path = resource_path("hud.html")
+                if os.path.isfile(path):
+                    with open(path, "rb") as f:
+                        self._send(f.read(), "text/html; charset=utf-8")
+                else:
+                    self._send("not found", "text/plain; charset=utf-8", 404)
             elif route in ("/score.json", "/api/state"):
                 self._send(json.dumps(state.snapshot(), ensure_ascii=False),
                            "application/json; charset=utf-8")
@@ -390,11 +417,19 @@ def make_handler(state):
                 payload = json.loads(self.rfile.read(length) or b"{}")
             except (ValueError, OSError):
                 payload = {}
-            if route == "/api/manual":
+            if route == "/api/ingest":
+                if ingest_token and self.headers.get("X-VA-Token", "") != ingest_token:
+                    self._send(json.dumps({"ok": False, "error": "bad token"}),
+                               "application/json; charset=utf-8", 403)
+                    return
+                ok = state.apply_remote(payload)
+                self._send(json.dumps({"ok": ok}, ensure_ascii=False),
+                           "application/json; charset=utf-8", 200 if ok else 400)
+                return
+            elif route == "/api/manual":
                 result = state.manual(payload.get("action", ""), payload)
             elif route == "/api/phase":
-                result = state.set_phase(payload.get("phase", ""),
-                                         payload.get("auto"))
+                result = state.set_phase(payload.get("phase", ""), payload.get("auto"))
             elif route == "/api/player":
                 result = state.correct_player(payload.get("team", "left"),
                                               payload.get("slot", 0),
@@ -414,52 +449,19 @@ def make_handler(state):
     return Handler
 
 
-def start_server(state, port):
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    print(f"HUD 服务已启动：OBS 浏览器源 http://127.0.0.1:{port}/"
-          f"  控制页 http://127.0.0.1:{port}/control"
-          f"  编辑器 http://127.0.0.1:{port}/editor")
+def start_server(state, port, host="127.0.0.1", ingest_token=""):
+    server = ThreadingHTTPServer((host, port), make_handler(state, ingest_token))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"HTTP 服务已启动：http://{host}:{port}/")
     return server
 
 
-# ---------------- 截屏识别 ----------------
-
-def region_box(region):
-    return {"left": int(region["x"]), "top": int(region["y"]),
-            "width": int(region["width"]), "height": int(region["height"])}
-
-
-def capture_loop(state, config, recognizer, stop_event):
-    import cv2
-    import mss
-    import numpy as np
-
-    left_box = region_box(config["left_score_region"])
-    right_box = region_box(config["right_score_region"])
-    interval = float(config.get("poll_interval_seconds", 0.5))
-    save_debug = bool(config.get("save_debug_crops", False))
-    with mss.mss() as sct:
-        while not stop_event.is_set():
-            try:
-                left_img = np.array(sct.grab(left_box))[:, :, :3]
-                right_img = np.array(sct.grab(right_box))[:, :, :3]
-                if save_debug:
-                    cv2.imwrite(os.path.join(BASE_DIR, "debug_left.png"), left_img)
-                    cv2.imwrite(os.path.join(BASE_DIR, "debug_right.png"), right_img)
-                state.feed_recognition(recognizer.recognize(left_img),
-                                       recognizer.recognize(right_img))
-            except Exception as exc:  # 截屏偶发失败不退出，保持上次比分
-                print(f"[warn] 截屏/识别失败（保持上次比分）：{exc}")
-            stop_event.wait(interval)
-
+# ---------------- 截屏识别（TAB 记分板） ----------------
 
 def capture_loop_scoreboard(state, config, stop_event):
-    """方案B：截全屏 -> TAB 记分板识别 -> 选手表；同时用顶部比分条读比分。
+    """截全屏 -> TAB 记分板识别 -> 选手表。TAB 由人工/物理按住，程序不自动按键。
 
-    TAB 由闲置电脑观战席人工/物理按住，本程序只读画面，不自动按键。
-    记分板没显示（识别置信度全低）时保留上次选手数据。
+    记分板没显示（置信度全低）或暂停时保留上次选手数据。
     """
     import mss
     import numpy as np
@@ -468,35 +470,68 @@ def capture_loop_scoreboard(state, config, stop_event):
 
     sb_rec = ScoreboardRecognizer(config)
     tracker = ScoreboardTracker(config)
-    score_rec = ScoreRecognizer(config)
     interval = float(config.get("poll_interval_seconds", 0.5))
     save_debug = bool(config.get("save_debug_crops", False))
     with mss.mss() as sct:
         monitor = sct.monitors[1]
         while not stop_event.is_set():
             try:
-                frame = np.array(sct.grab(monitor))[:, :, :3]
-                if save_debug:
-                    import cv2
-                    cv2.imwrite(os.path.join(BASE_DIR, "debug_frame.png"), frame)
-                records = sb_rec.recognize_frame(frame)
-                if any(r["confidence"] > 0 for r in records):
-                    state.update_players(tracker.feed(records))
-                # 比分仍读顶部比分条（记分板不含大比分数字时兜底）
-                h, w = frame.shape[:2]
-                sx = w / float(config.get("screen_width", 1920))
-                sy = h / float(config.get("screen_height", 1080))
-
-                def crop(region):
-                    x, y = int(region["x"] * sx), int(region["y"] * sy)
-                    return frame[y:y + int(region["height"] * sy),
-                                 x:x + int(region["width"] * sx)]
-
-                state.feed_recognition(
-                    score_rec.recognize(crop(config["left_score_region"])),
-                    score_rec.recognize(crop(config["right_score_region"])))
+                if not state.auto_paused:
+                    frame = np.array(sct.grab(monitor))[:, :, :3]
+                    if save_debug:
+                        import cv2
+                        cv2.imwrite(data_path("debug_frame.png"), frame)
+                    records = sb_rec.recognize_frame(frame)
+                    if any(r["confidence"] > 0 for r in records):
+                        state.update_players(tracker.feed(records))
             except Exception as exc:
                 print(f"[warn] 记分板识别失败（保留上次数据）：{exc}")
+            stop_event.wait(interval)
+
+
+def post_ingest(url, payload, token="", timeout=3):
+    """发送端把一帧识别结果 POST 给导播机 /api/ingest。返回 HTTP 状态码。"""
+    req = urllib.request.Request(
+        url.rstrip("/") + "/api/ingest",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 **({"X-VA-Token": token} if token else {})},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status
+
+
+def sender_loop(config, director_url, token, stop_event, status_cb=None):
+    """发送端：闲置观战机读 TAB 记分板，经局域网 HTTP 发给导播机。
+
+    TAB 由人工/物理按住，程序只读画面、不自动按键。
+    """
+    import mss
+    import numpy as np
+
+    from scoreboard import ScoreboardRecognizer, ScoreboardTracker
+
+    sb_rec = ScoreboardRecognizer(config)
+    tracker = ScoreboardTracker(config)
+    interval = float(config.get("poll_interval_seconds", 0.5))
+    with mss.mss() as sct:
+        monitor = sct.monitors[1]
+        while not stop_event.is_set():
+            try:
+                frame = np.array(sct.grab(monitor))[:, :, :3]
+                records = sb_rec.recognize_frame(frame)
+                if any(r["confidence"] > 0 for r in records):
+                    confirmed = tracker.feed(records)
+                    post_ingest(director_url,
+                                {"players": confirmed, "sent_at": time.time()}, token)
+                    if status_cb:
+                        status_cb("发送中")
+                elif status_cb:
+                    status_cb("未识别到记分板（确认 TAB 已按住）")
+            except Exception as exc:
+                print(f"[warn] 发送端失败：{exc}")
+                if status_cb:
+                    status_cb(f"发送失败：{exc}")
             stop_event.wait(interval)
 
 
@@ -518,7 +553,7 @@ def recognize_scoreboard_file(config, path):
     rec = ScoreboardRecognizer(config)
     tracker = ScoreboardTracker(config)
     records = tracker.feed(rec.recognize_frame(img))
-    records = tracker.feed(rec.recognize_frame(img))  # 第二帧满足连续确认
+    records = tracker.feed(rec.recognize_frame(img))
     for r in records:
         print(f"{r['team']}{r['slot'] + 1} id={r['id']} agent={r['agent']} "
               f"credits={r['credits']} KDA={r['kills']}/{r['deaths']}/{r['assists']} "
@@ -526,102 +561,27 @@ def recognize_scoreboard_file(config, path):
     return 0
 
 
-def recognize_image_file(config, recognizer, path):
-    import cv2
-
-    img = cv2.imread(path)
-    if img is None:
-        print(f"读不到图片：{path}")
-        return 1
-    h, w = img.shape[:2]
-    sx = w / float(config.get("screen_width", 1920))
-    sy = h / float(config.get("screen_height", 1080))
-
-    def crop(region):
-        x = int(region["x"] * sx); y = int(region["y"] * sy)
-        cw = int(region["width"] * sx); ch = int(region["height"] * sy)
-        return img[y:y + ch, x:x + cw]
-
-    left = recognizer.recognize(crop(config["left_score_region"]))
-    right = recognizer.recognize(crop(config["right_score_region"]))
-    print(f"识别结果：左 {left} : 右 {right}")
-    return 0 if left is not None and right is not None else 2
-
-
-def capture_once(config):
-    import cv2
-    import mss
-    import numpy as np
-
-    with mss.mss() as sct:
-        for name, key in (("debug_left.png", "left_score_region"),
-                          ("debug_right.png", "right_score_region")):
-            img = np.array(sct.grab(region_box(config[key])))[:, :, :3]
-            cv2.imwrite(os.path.join(BASE_DIR, name), img)
-            print(f"已保存 {name}（{img.shape[1]}x{img.shape[0]}）")
-
-
-def keyboard_loop(state, stop_event):
-    """Windows 控制台按键兜底；非 Windows 直接跳过（用控制页）。"""
-    try:
-        import msvcrt
-    except ImportError:
-        return
-    actions = {"1": "left_plus", "2": "left_minus", "3": "right_plus",
-               "4": "right_minus", "r": "reset", "p": "toggle_pause"}
-    print("按键兜底：1/2 左队加/减分，3/4 右队加/减分，r 重置，p 暂停/恢复自动，q 退出")
-    while not stop_event.is_set():
-        if msvcrt.kbhit():
-            key = msvcrt.getch().decode("utf-8", "ignore").lower()
-            if key == "q":
-                stop_event.set()
-                break
-            if key in actions:
-                state.manual(actions[key])
-        time.sleep(0.05)
-
-
 def main():
-    parser = argparse.ArgumentParser(description="无畏契约直播 HUD 原型")
-    parser.add_argument("--demo", action="store_true", help="不截屏，只起服务手动改分")
-    parser.add_argument("--scheme", choices=["A", "B"], help="A=顶部比分条 B=TAB记分板")
-    parser.add_argument("--image", help="对一张截图按 config 区域识别比分一次")
+    parser = argparse.ArgumentParser(description="VA-HUD 无畏契约自办赛 HUD")
+    parser.add_argument("--demo", action="store_true", help="不截屏，只起 HTTP 服务")
     parser.add_argument("--scoreboard-image", help="对一张 TAB 记分板截图识别一次")
-    parser.add_argument("--capture-once", action="store_true", help="截一次比分区域存图")
     args = parser.parse_args()
 
     config = load_config()
-    if args.scheme:
-        config["scheme"] = args.scheme
-    recognizer = ScoreRecognizer(config)
-    print(f"模板字体：{recognizer.font_used or '未找到（请在 config 里填 template_font_path）'}")
-    if recognizer.user_template_digits:
-        print(f"已加载用户校准模板数字：{recognizer.user_template_digits}")
-
     if args.scoreboard_image:
         return recognize_scoreboard_file(config, args.scoreboard_image)
-    if args.image:
-        return recognize_image_file(config, recognizer, args.image)
-    if args.capture_once:
-        capture_once(config)
-        return 0
 
     state = ScoreState(config)
     write_score_file(state.snapshot())
     start_server(state, int(config.get("http_port", 8765)))
     stop_event = threading.Event()
-    threading.Thread(target=keyboard_loop, args=(state, stop_event), daemon=True).start()
     threading.Thread(target=phase_tick_loop, args=(state, stop_event), daemon=True).start()
     if args.demo:
-        print("演示模式：不截屏。用控制页改分，HUD 会自动更新。Ctrl+C 退出。")
-    elif state.scheme == "B":
+        print("演示模式：不截屏。Ctrl+C 退出。")
+    else:
         threading.Thread(target=capture_loop_scoreboard,
                          args=(state, config, stop_event), daemon=True).start()
-        print("方案B运行中：读 TAB 记分板画面（TAB 需人工/物理按住，程序不自动按键）。Ctrl+C 退出。")
-    else:
-        threading.Thread(target=capture_loop,
-                         args=(state, config, recognizer, stop_event), daemon=True).start()
-        print("方案A运行中（只截屏幕顶部比分区域）。Ctrl+C 退出。")
+        print("记分板识别运行中（TAB 需人工/物理按住，程序不自动按键）。Ctrl+C 退出。")
     try:
         while not stop_event.is_set():
             time.sleep(0.2)
