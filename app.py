@@ -547,8 +547,10 @@ def main():
     overlay = HudOverlay(root, controller)
 
     def label(parent, text, **kw):
-        return tk.Label(parent, text=text, bg=BG, fg=FG,
-                        font=kw.pop("font", ("Microsoft YaHei", 12)), **kw)
+        kw.setdefault("bg", BG)
+        kw.setdefault("fg", FG)
+        kw.setdefault("font", ("Microsoft YaHei", 12))
+        return tk.Label(parent, text=text, **kw)
 
     def button(parent, text, cmd, accent=False):
         return tk.Button(parent, text=text, command=cmd,
