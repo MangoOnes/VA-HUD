@@ -40,6 +40,29 @@ def fuzzy_match_id(text, roster_ids, threshold=0.55):
     return None, best_ratio
 
 
+def cell_binary(image):
+    """真实记分板单元格 -> 白字黑底二值图。
+
+    记分板是半透明面板（青/红底，背景场景会透出来），文字是白色或
+    高亮行的黄色。用 HSV 取「高亮度且低饱和（白字）或黄色」像素，
+    比 Otsu 全局阈值更能压掉透出的背景；再裁掉上下边框线区域并放大。
+    """
+    if image is None or image.size == 0:
+        return np.zeros((1, 1), dtype=np.uint8)
+    h = image.shape[0]
+    img = image[int(h * 0.08):max(int(h * 0.92), int(h * 0.08) + 1)]
+    if img.ndim == 3:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        white = cv2.inRange(hsv, np.array([0, 0, 165]), np.array([180, 95, 255]))
+        yellow = cv2.inRange(hsv, np.array([18, 90, 165]), np.array([38, 255, 255]))
+        binary = white | yellow
+    else:
+        _, binary = cv2.threshold(img, 165, 255, cv2.THRESH_BINARY)
+    binary = cv2.resize(binary, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    return cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+
+
 def valid_number(field, value):
     if value is None:
         return False
@@ -54,7 +77,7 @@ class CharRecognizer:
     并在 config 开启 use_tesseract_ocr，读出后再模糊匹配名单。
     """
 
-    CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
     def __init__(self, config=None):
         config = config or {}
@@ -94,12 +117,12 @@ class CharRecognizer:
         """模板匹配读一行大写字母/数字文本，返回 (text, 平均置信度)。"""
         if image is None or image.size == 0 or not self.templates:
             return "", 0.0
-        binary = preprocess(image)
+        binary = cell_binary(image)
         glyphs = segment_digits(binary)
         chars, scores = [], []
         for norm in glyphs:
             ch, score = self._match_char(norm)
-            if ch is None or score < 0.35:
+            if ch is None or score < 0.28:
                 continue
             chars.append(ch)
             scores.append(score)
@@ -111,7 +134,7 @@ class CharRecognizer:
         """模板匹配读数字并做合理性校验，返回 (value|None, 置信度)。"""
         if image is None or image.size == 0:
             return None, 0.0
-        binary = preprocess(image)
+        binary = cell_binary(image)
         glyphs = segment_digits(binary)
         if not glyphs or len(glyphs) > 5:
             return None, 0.0
@@ -126,6 +149,29 @@ class CharRecognizer:
         if not valid_number(field, value):
             return None, 0.0
         return value, float(np.mean(scores))
+
+    def recognize_ult(self, image):
+        """大招列真实格式是「当前 / 上限」或 READY。
+
+        返回 (points|None, max|None, ready, 置信度)。READY 时点数未知
+        （上限因英雄而异），只标记 ready，不编造点数。
+        """
+        if image is None or image.size == 0:
+            return None, None, False, 0.0
+        glyphs = segment_digits(cell_binary(image))
+        if len(glyphs) >= 4:  # READY 五个字母；x/y 只有 3 个字形
+            return None, None, True, 0.7
+        if len(glyphs) == 1:  # 合成测试/旧格式单数字
+            digit, score = self.digit_rec.match_digit(glyphs[0])
+            if digit is not None and score >= 0.35:
+                return digit, None, False, score
+            return None, None, False, 0.0
+        if len(glyphs) in (2, 3):  # 当前 / 上限；高分辨率下斜杠可能被过滤成 2 字形
+            cur, s1 = self.digit_rec.match_digit(glyphs[0])
+            top, s2 = self.digit_rec.match_digit(glyphs[-1])
+            if cur is not None and s1 >= 0.35:
+                return cur, top if s2 >= 0.35 else None, False, float((s1 + s2) / 2)
+        return None, None, False, 0.0
 
 
 class ScoreboardRecognizer:
@@ -225,7 +271,8 @@ class ScoreboardRecognizer:
             slot = i % 5
             rec = {"team": team, "slot": slot, "id": None, "id_raw": "",
                    "agent": None, "credits": None, "kills": None, "deaths": None,
-                   "assists": None, "ult_points": None, "alive": None,
+                   "assists": None, "ult_points": None, "ult_max": None,
+                   "ult_ready": None, "alive": None,
                    "confidence": 0.0}
             if row.size == 0:
                 results.append(rec)
@@ -245,8 +292,7 @@ class ScoreboardRecognizer:
                 confs.append(max(id_conf, ratio))
             # 数字列
             for field, col in (("credits", "credits"), ("kills", "kills"),
-                               ("deaths", "deaths"), ("assists", "assists"),
-                               ("ult_points", "ult")):
+                               ("deaths", "deaths"), ("assists", "assists")):
                 cell = self._column(row, col)
                 if self.use_ocr:
                     text = re.sub(r"\D", "", self._ocr_text(cell, "0123456789"))
@@ -259,6 +305,24 @@ class ScoreboardRecognizer:
                 rec[field] = value
                 if value is not None:
                     confs.append(conf)
+            # 大招列：「当前 / 上限」或 READY（OCR 路径同样按此格式解析）
+            ult_cell = self._column(row, "ult")
+            if self.use_ocr:
+                text = self._ocr_text(ult_cell).upper()
+                m = re.search(r"(\d)\s*/\s*(\d)", text)
+                if "READY" in text:
+                    rec["ult_ready"] = True
+                    confs.append(0.8)
+                elif m:
+                    rec["ult_points"], rec["ult_max"] = int(m.group(1)), int(m.group(2))
+                    rec["ult_ready"] = False
+                    confs.append(0.8)
+            else:
+                points, top, ready, uconf = self.chars.recognize_ult(ult_cell)
+                rec["ult_points"], rec["ult_max"] = points, top
+                rec["ult_ready"] = ready if (ready or points is not None) else None
+                if points is not None or ready:
+                    confs.append(uconf)
             # 英雄模板匹配（无模板 -> None，上层回退手动/名单默认）
             agent, agent_conf = self._match_agent(self._column(row, "agent"))
             rec["agent"] = agent
@@ -276,7 +340,7 @@ class ScoreboardRecognizer:
 class ScoreboardTracker:
     """连续帧确认 + 保留上次值：同一选手同一字段连续 confirm_frames 帧一致才更新。"""
 
-    FIELDS = ("id", "agent", "credits", "kills", "deaths", "assists", "ult_points", "alive")
+    FIELDS = ("id", "agent", "credits", "kills", "deaths", "assists", "ult_points", "ult_max", "ult_ready", "alive")
 
     def __init__(self, config=None):
         sb = (config or {}).get("scoreboard", {})
