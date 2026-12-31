@@ -1,4 +1,4 @@
-"""方案B：TAB 记分板全量识别（只读画面）。
+"""TAB 记分板全量识别（只读画面，VA-HUD 唯一识别方式）。
 
 闲置电脑以观战席进入对局、由人/物理方式按住 TAB 显示记分板，
 本模块只截取画面做 OCR / 模板匹配：不读内存、不调用游戏接口、不自动按键。
@@ -15,9 +15,8 @@ import re
 import cv2
 import numpy as np
 
-from recognizer import ScoreRecognizer, preprocess, segment_digits, _find_font, _normalize_digit
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+from digits import DigitRecognizer, preprocess, segment_digits, _find_font, _normalize_digit
+from paths import app_dir, resource_dir
 
 # 数字合理范围：资金 0-9000，K/D/A 0-60，大招点数 0-9
 RANGES = {"credits": (0, 9000), "kills": (0, 60), "deaths": (0, 60),
@@ -59,7 +58,7 @@ class CharRecognizer:
 
     def __init__(self, config=None):
         config = config or {}
-        self.digit_rec = ScoreRecognizer({**config, "max_score": 99999})
+        self.digit_rec = DigitRecognizer(config)
         self.templates = {}
         font = _find_font(config.get("template_font_path", ""))
         if font:
@@ -118,7 +117,7 @@ class CharRecognizer:
             return None, 0.0
         chars, scores = [], []
         for norm in glyphs:
-            digit, score = self.digit_rec._match_digit(norm)
+            digit, score = self.digit_rec.match_digit(norm)
             if digit is None or score < 0.35:
                 return None, 0.0
             chars.append(str(digit))
@@ -151,7 +150,10 @@ class ScoreboardRecognizer:
 
     def _load_agent_templates(self, rel_dir):
         """templates/agents/<英雄名>.png，文件名即英雄名。无模板返回 {}（回退手动选择）。"""
-        path = os.path.join(BASE_DIR, rel_dir)
+        # 优先 exe 同目录 templates/（用户自采），没有再用打包资源
+        path = os.path.join(app_dir(), rel_dir)
+        if not os.path.isdir(path):
+            path = os.path.join(resource_dir(), rel_dir)
         templates = {}
         if os.path.isdir(path):
             for name in sorted(os.listdir(path)):
