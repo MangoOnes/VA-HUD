@@ -146,8 +146,8 @@
     "components": {
      "banner": {
       "visible": true,
-      "x": 760,
-      "y": 150
+      "x": 750,
+      "y": 222
      },
      "economy": {
       "visible": true,
@@ -171,8 +171,8 @@
      },
      "round_history": {
       "visible": true,
-      "x": 760,
-      "y": 108
+      "x": 700,
+      "y": 166
      }
     },
     "font_scale": 1.0,
@@ -188,8 +188,8 @@
     "components": {
      "banner": {
       "visible": false,
-      "x": 760,
-      "y": 150
+      "x": 750,
+      "y": 222
      },
      "economy": {
       "visible": false,
@@ -213,8 +213,8 @@
      },
      "round_history": {
       "visible": true,
-      "x": 760,
-      "y": 108
+      "x": 700,
+      "y": 166
      }
     },
     "font_scale": 1.0,
