@@ -1,7 +1,138 @@
 {
- "_comment": "坐标以 1920x1080 为基准，换分辨率按比例缩放。区域坐标是估算初始值，必须按实际画面校准（calibrate.py / app.py 校准提示）。方案A=顶部比分条，方案B=TAB记分板全量（闲置电脑观战按住TAB，程序只读画面、不自动按键）。",
- "confirm_frames": 3,
+ "_comment": "VA-HUD 配置：闲置电脑观战按住 TAB，程序只读画面识别记分板。坐标以 1920x1080 为基准，区域是估算值，需按实际画面校准（程序内校准截图按钮）。",
+ "team_left_name": "进攻方",
+ "team_right_name": "防守方",
+ "team_left_short": "",
+ "team_right_short": "",
+ "team_left_logo": "",
+ "team_right_logo": "",
+ "receiver_enabled": false,
+ "receiver_port": 8766,
+ "ingest_token": "",
+ "director_url": "http://192.168.1.100:8766",
+ "max_score": 15,
+ "poll_interval_seconds": 0.5,
+ "screen_width": 1920,
+ "screen_height": 1080,
+ "http_enabled": false,
  "http_port": 8765,
+ "save_debug_crops": false,
+ "use_tesseract_ocr": false,
+ "tesseract_cmd": "",
+ "template_font_path": "",
+ "match": {
+  "bo": 3,
+  "left_side": "attack",
+  "map_name": "",
+  "round_history": []
+ },
+ "phase": {
+  "auto": true,
+  "buy_seconds": 30,
+  "live_collapse_delay_seconds": 5,
+  "round_end_seconds": 7
+ },
+ "roster": {
+  "left": [
+   {
+    "agent": "捷风",
+    "display": "ALPHA1",
+    "id": "ALPHA1"
+   },
+   {
+    "agent": "猎枭",
+    "display": "BRAVO2",
+    "id": "BRAVO2"
+   },
+   {
+    "agent": "贤者",
+    "display": "CHARLIE3",
+    "id": "CHARLIE3"
+   },
+   {
+    "agent": "雷兹",
+    "display": "DELTA4",
+    "id": "DELTA4"
+   },
+   {
+    "agent": "奇乐",
+    "display": "ECHO5",
+    "id": "ECHO5"
+   }
+  ],
+  "right": [
+   {
+    "agent": "不死鸟",
+    "display": "FOXTROT6",
+    "id": "FOXTROT6"
+   },
+   {
+    "agent": "斯凯",
+    "display": "GOLF7",
+    "id": "GOLF7"
+   },
+   {
+    "agent": "海神",
+    "display": "HOTEL8",
+    "id": "HOTEL8"
+   },
+   {
+    "agent": "霓虹",
+    "display": "INDIA9",
+    "id": "INDIA9"
+   },
+   {
+    "agent": "保安",
+    "display": "JULIET10",
+    "id": "JULIET10"
+   }
+  ]
+ },
+ "scoreboard": {
+  "agent_match_threshold": 0.72,
+  "agent_template_dir": "templates/agents",
+  "alive_brightness_threshold": 160,
+  "columns": {
+   "agent": [
+    0.005,
+    0.055
+   ],
+   "assists": [
+    0.76,
+    0.81
+   ],
+   "credits": [
+    0.52,
+    0.62
+   ],
+   "deaths": [
+    0.7,
+    0.75
+   ],
+   "id": [
+    0.065,
+    0.33
+   ],
+   "kills": [
+    0.64,
+    0.69
+   ],
+   "ult": [
+    0.83,
+    0.9
+   ]
+  },
+  "confirm_frames": 2,
+  "id_fuzzy_threshold": 0.55,
+  "region": {
+   "row_gap": 4,
+   "row_height": 52,
+   "team_gap": 36,
+   "width": 1200,
+   "x": 360,
+   "y": 210
+  }
+ },
  "hud": {
   "active_preset": "大师赛紧凑",
   "presets": {
@@ -90,144 +221,5 @@
     "opacity": 0.9
    }
   }
- },
- "left_score_region": {
-  "height": 44,
-  "width": 56,
-  "x": 868,
-  "y": 2
- },
- "match": {
-  "bo": 3,
-  "left_side": "attack",
-  "map_name": "",
-  "round_history": []
- },
- "max_score": 15,
- "phase": {
-  "_comment": "阶段状态机 buy→live→round_end→buy，timeout手动。auto=true时按计时与比分变化自动切换；也可控制页/app手动切。",
-  "auto": true,
-  "buy_seconds": 30,
-  "live_collapse_delay_seconds": 5,
-  "round_end_seconds": 7
- },
- "poll_interval_seconds": 0.5,
- "right_score_region": {
-  "height": 44,
-  "width": 56,
-  "x": 996,
-  "y": 2
- },
- "roster": {
-  "_comment": "预录入选手名单：id为游戏内ID（OCR模糊匹配目标），display为HUD展示名，agent为默认英雄（无英雄模板时回退显示，可在控制页改）。",
-  "left": [
-   {
-    "agent": "捷风",
-    "display": "ALPHA1",
-    "id": "ALPHA1"
-   },
-   {
-    "agent": "猎枭",
-    "display": "BRAVO2",
-    "id": "BRAVO2"
-   },
-   {
-    "agent": "贤者",
-    "display": "CHARLIE3",
-    "id": "CHARLIE3"
-   },
-   {
-    "agent": "雷兹",
-    "display": "DELTA4",
-    "id": "DELTA4"
-   },
-   {
-    "agent": "奇乐",
-    "display": "ECHO5",
-    "id": "ECHO5"
-   }
-  ],
-  "right": [
-   {
-    "agent": "不死鸟",
-    "display": "FOXTROT6",
-    "id": "FOXTROT6"
-   },
-   {
-    "agent": "斯凯",
-    "display": "GOLF7",
-    "id": "GOLF7"
-   },
-   {
-    "agent": "海神",
-    "display": "HOTEL8",
-    "id": "HOTEL8"
-   },
-   {
-    "agent": "霓虹",
-    "display": "INDIA9",
-    "id": "INDIA9"
-   },
-   {
-    "agent": "保安",
-    "display": "JULIET10",
-    "id": "JULIET10"
-   }
-  ]
- },
- "save_debug_crops": false,
- "scheme": "A",
- "scoreboard": {
-  "_comment": "TAB记分板区域：x/y为左上，width为整表宽，row_height行高，row_gap行间距，team_gap两队之间额外间隔。columns为各列在整表宽度中的起止比例 [start,end]。按实际TAB画面校准。",
-  "agent_match_threshold": 0.72,
-  "agent_template_dir": "templates/agents",
-  "alive_brightness_threshold": 160,
-  "columns": {
-   "agent": [
-    0.005,
-    0.055
-   ],
-   "assists": [
-    0.76,
-    0.81
-   ],
-   "credits": [
-    0.52,
-    0.62
-   ],
-   "deaths": [
-    0.7,
-    0.75
-   ],
-   "id": [
-    0.065,
-    0.33
-   ],
-   "kills": [
-    0.64,
-    0.69
-   ],
-   "ult": [
-    0.83,
-    0.9
-   ]
-  },
-  "confirm_frames": 2,
-  "id_fuzzy_threshold": 0.55,
-  "region": {
-   "row_gap": 4,
-   "row_height": 52,
-   "team_gap": 36,
-   "width": 1200,
-   "x": 360,
-   "y": 210
-  }
- },
- "screen_height": 1080,
- "screen_width": 1920,
- "team_left_name": "进攻方",
- "team_right_name": "防守方",
- "template_font_path": "",
- "tesseract_cmd": "",
- "use_tesseract_ocr": false
+ }
 }
